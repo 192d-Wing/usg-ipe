@@ -1,0 +1,1218 @@
+{
+  "bomFormat": "CycloneDX",
+  "components": [
+    {
+      "bom-ref": "pkg:cargo/aead@0.6.1",
+      "name": "aead",
+      "purl": "pkg:cargo/aead@0.6.1",
+      "type": "library",
+      "version": "0.6.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/aes-gcm@0.11.1",
+      "name": "aes-gcm",
+      "purl": "pkg:cargo/aes-gcm@0.11.1",
+      "type": "library",
+      "version": "0.11.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/aes@0.9.4",
+      "name": "aes",
+      "purl": "pkg:cargo/aes@0.9.4",
+      "type": "library",
+      "version": "0.9.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/autocfg@1.5.2",
+      "name": "autocfg",
+      "purl": "pkg:cargo/autocfg@1.5.2",
+      "type": "library",
+      "version": "1.5.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/base16ct@1.0.0",
+      "name": "base16ct",
+      "purl": "pkg:cargo/base16ct@1.0.0",
+      "type": "library",
+      "version": "1.0.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/base64ct@1.8.3",
+      "name": "base64ct",
+      "purl": "pkg:cargo/base64ct@1.8.3",
+      "type": "library",
+      "version": "1.8.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/block-buffer@0.12.3",
+      "name": "block-buffer",
+      "purl": "pkg:cargo/block-buffer@0.12.3",
+      "type": "library",
+      "version": "0.12.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/cfg-if@1.0.5",
+      "name": "cfg-if",
+      "purl": "pkg:cargo/cfg-if@1.0.5",
+      "type": "library",
+      "version": "1.0.5"
+    },
+    {
+      "bom-ref": "pkg:cargo/chacha20@0.10.2",
+      "name": "chacha20",
+      "purl": "pkg:cargo/chacha20@0.10.2",
+      "type": "library",
+      "version": "0.10.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/chacha20poly1305@0.11.0",
+      "name": "chacha20poly1305",
+      "purl": "pkg:cargo/chacha20poly1305@0.11.0",
+      "type": "library",
+      "version": "0.11.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/cipher@0.5.3",
+      "name": "cipher",
+      "purl": "pkg:cargo/cipher@0.5.3",
+      "type": "library",
+      "version": "0.5.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/cmov@0.5.4",
+      "name": "cmov",
+      "purl": "pkg:cargo/cmov@0.5.4",
+      "type": "library",
+      "version": "0.5.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/const-oid@0.10.3",
+      "name": "const-oid",
+      "purl": "pkg:cargo/const-oid@0.10.3",
+      "type": "library",
+      "version": "0.10.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/cpubits@0.1.1",
+      "name": "cpubits",
+      "purl": "pkg:cargo/cpubits@0.1.1",
+      "type": "library",
+      "version": "0.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/cpufeatures@0.3.2",
+      "name": "cpufeatures",
+      "purl": "pkg:cargo/cpufeatures@0.3.2",
+      "type": "library",
+      "version": "0.3.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/crypto-bigint@0.7.12",
+      "name": "crypto-bigint",
+      "purl": "pkg:cargo/crypto-bigint@0.7.12",
+      "type": "library",
+      "version": "0.7.12"
+    },
+    {
+      "bom-ref": "pkg:cargo/crypto-common@0.2.2",
+      "name": "crypto-common",
+      "purl": "pkg:cargo/crypto-common@0.2.2",
+      "type": "library",
+      "version": "0.2.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/ctr@0.10.1",
+      "name": "ctr",
+      "purl": "pkg:cargo/ctr@0.10.1",
+      "type": "library",
+      "version": "0.10.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/ctutils@0.4.9",
+      "name": "ctutils",
+      "purl": "pkg:cargo/ctutils@0.4.9",
+      "type": "library",
+      "version": "0.4.9"
+    },
+    {
+      "bom-ref": "pkg:cargo/curve25519-dalek-derive@0.1.1",
+      "name": "curve25519-dalek-derive",
+      "purl": "pkg:cargo/curve25519-dalek-derive@0.1.1",
+      "type": "library",
+      "version": "0.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/curve25519-dalek@5.1.1",
+      "name": "curve25519-dalek",
+      "purl": "pkg:cargo/curve25519-dalek@5.1.1",
+      "type": "library",
+      "version": "5.1.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/der@0.8.3",
+      "name": "der",
+      "purl": "pkg:cargo/der@0.8.3",
+      "type": "library",
+      "version": "0.8.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/digest@0.11.3",
+      "name": "digest",
+      "purl": "pkg:cargo/digest@0.11.3",
+      "type": "library",
+      "version": "0.11.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/ecdsa@0.17.1",
+      "name": "ecdsa",
+      "purl": "pkg:cargo/ecdsa@0.17.1",
+      "type": "library",
+      "version": "0.17.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/elliptic-curve@0.14.3",
+      "name": "elliptic-curve",
+      "purl": "pkg:cargo/elliptic-curve@0.14.3",
+      "type": "library",
+      "version": "0.14.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/ff@0.14.0",
+      "name": "ff",
+      "purl": "pkg:cargo/ff@0.14.0",
+      "type": "library",
+      "version": "0.14.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/fiat-crypto@0.3.0",
+      "name": "fiat-crypto",
+      "purl": "pkg:cargo/fiat-crypto@0.3.0",
+      "type": "library",
+      "version": "0.3.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/getrandom@0.4.4",
+      "name": "getrandom",
+      "purl": "pkg:cargo/getrandom@0.4.4",
+      "type": "library",
+      "version": "0.4.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/ghash@0.6.0",
+      "name": "ghash",
+      "purl": "pkg:cargo/ghash@0.6.0",
+      "type": "library",
+      "version": "0.6.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/group@0.14.0",
+      "name": "group",
+      "purl": "pkg:cargo/group@0.14.0",
+      "type": "library",
+      "version": "0.14.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/hex@0.4.3",
+      "name": "hex",
+      "purl": "pkg:cargo/hex@0.4.3",
+      "type": "library",
+      "version": "0.4.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/hkdf@0.13.0",
+      "name": "hkdf",
+      "purl": "pkg:cargo/hkdf@0.13.0",
+      "type": "library",
+      "version": "0.13.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/hmac@0.13.0",
+      "name": "hmac",
+      "purl": "pkg:cargo/hmac@0.13.0",
+      "type": "library",
+      "version": "0.13.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/hybrid-array@0.4.16",
+      "name": "hybrid-array",
+      "purl": "pkg:cargo/hybrid-array@0.4.16",
+      "type": "library",
+      "version": "0.4.16"
+    },
+    {
+      "bom-ref": "pkg:cargo/inout@0.2.6",
+      "name": "inout",
+      "purl": "pkg:cargo/inout@0.2.6",
+      "type": "library",
+      "version": "0.2.6"
+    },
+    {
+      "bom-ref": "pkg:cargo/itoa@1.0.19",
+      "name": "itoa",
+      "purl": "pkg:cargo/itoa@1.0.19",
+      "type": "library",
+      "version": "1.0.19"
+    },
+    {
+      "bom-ref": "pkg:cargo/keccak@0.2.4",
+      "name": "keccak",
+      "purl": "pkg:cargo/keccak@0.2.4",
+      "type": "library",
+      "version": "0.2.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/kem@0.3.0",
+      "name": "kem",
+      "purl": "pkg:cargo/kem@0.3.0",
+      "type": "library",
+      "version": "0.3.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/libc@0.2.192",
+      "name": "libc",
+      "purl": "pkg:cargo/libc@0.2.192",
+      "type": "library",
+      "version": "0.2.192"
+    },
+    {
+      "bom-ref": "pkg:cargo/memchr@2.8.4",
+      "name": "memchr",
+      "purl": "pkg:cargo/memchr@2.8.4",
+      "type": "library",
+      "version": "2.8.4"
+    },
+    {
+      "bom-ref": "pkg:cargo/ml-dsa@0.1.3",
+      "name": "ml-dsa",
+      "purl": "pkg:cargo/ml-dsa@0.1.3",
+      "type": "library",
+      "version": "0.1.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/ml-kem@0.3.8",
+      "name": "ml-kem",
+      "purl": "pkg:cargo/ml-kem@0.3.8",
+      "type": "library",
+      "version": "0.3.8"
+    },
+    {
+      "bom-ref": "pkg:cargo/module-lattice@0.2.7",
+      "name": "module-lattice",
+      "purl": "pkg:cargo/module-lattice@0.2.7",
+      "type": "library",
+      "version": "0.2.7"
+    },
+    {
+      "bom-ref": "pkg:cargo/num-traits@0.2.19",
+      "name": "num-traits",
+      "purl": "pkg:cargo/num-traits@0.2.19",
+      "type": "library",
+      "version": "0.2.19"
+    },
+    {
+      "bom-ref": "pkg:cargo/p384@0.14.0",
+      "name": "p384",
+      "purl": "pkg:cargo/p384@0.14.0",
+      "type": "library",
+      "version": "0.14.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/pkcs8@0.11.0",
+      "name": "pkcs8",
+      "purl": "pkg:cargo/pkcs8@0.11.0",
+      "type": "library",
+      "version": "0.11.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/poly1305@0.9.1",
+      "name": "poly1305",
+      "purl": "pkg:cargo/poly1305@0.9.1",
+      "type": "library",
+      "version": "0.9.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/polyval@0.7.3",
+      "name": "polyval",
+      "purl": "pkg:cargo/polyval@0.7.3",
+      "type": "library",
+      "version": "0.7.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/primefield@0.14.0",
+      "name": "primefield",
+      "purl": "pkg:cargo/primefield@0.14.0",
+      "type": "library",
+      "version": "0.14.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/primeorder@0.14.0",
+      "name": "primeorder",
+      "purl": "pkg:cargo/primeorder@0.14.0",
+      "type": "library",
+      "version": "0.14.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/proc-macro2@1.0.113",
+      "name": "proc-macro2",
+      "purl": "pkg:cargo/proc-macro2@1.0.113",
+      "type": "library",
+      "version": "1.0.113"
+    },
+    {
+      "bom-ref": "pkg:cargo/quote@1.0.47",
+      "name": "quote",
+      "purl": "pkg:cargo/quote@1.0.47",
+      "type": "library",
+      "version": "1.0.47"
+    },
+    {
+      "bom-ref": "pkg:cargo/r-efi@7.2.0",
+      "name": "r-efi",
+      "purl": "pkg:cargo/r-efi@7.2.0",
+      "type": "library",
+      "version": "7.2.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/rand_core@0.10.1",
+      "name": "rand_core",
+      "purl": "pkg:cargo/rand_core@0.10.1",
+      "type": "library",
+      "version": "0.10.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/rustc_version@0.4.1",
+      "name": "rustc_version",
+      "purl": "pkg:cargo/rustc_version@0.4.1",
+      "type": "library",
+      "version": "0.4.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/sec1@0.8.1",
+      "name": "sec1",
+      "purl": "pkg:cargo/sec1@0.8.1",
+      "type": "library",
+      "version": "0.8.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/semver@1.0.28",
+      "name": "semver",
+      "purl": "pkg:cargo/semver@1.0.28",
+      "type": "library",
+      "version": "1.0.28"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde@1.0.230",
+      "name": "serde",
+      "purl": "pkg:cargo/serde@1.0.230",
+      "type": "library",
+      "version": "1.0.230"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde_core@1.0.230",
+      "name": "serde_core",
+      "purl": "pkg:cargo/serde_core@1.0.230",
+      "type": "library",
+      "version": "1.0.230"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde_derive@1.0.230",
+      "name": "serde_derive",
+      "purl": "pkg:cargo/serde_derive@1.0.230",
+      "type": "library",
+      "version": "1.0.230"
+    },
+    {
+      "bom-ref": "pkg:cargo/serde_json@1.0.157",
+      "name": "serde_json",
+      "purl": "pkg:cargo/serde_json@1.0.157",
+      "type": "library",
+      "version": "1.0.157"
+    },
+    {
+      "bom-ref": "pkg:cargo/sha1@0.11.0",
+      "name": "sha1",
+      "purl": "pkg:cargo/sha1@0.11.0",
+      "type": "library",
+      "version": "0.11.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/sha2@0.11.3",
+      "name": "sha2",
+      "purl": "pkg:cargo/sha2@0.11.3",
+      "type": "library",
+      "version": "0.11.3"
+    },
+    {
+      "bom-ref": "pkg:cargo/sha3@0.12.0",
+      "name": "sha3",
+      "purl": "pkg:cargo/sha3@0.12.0",
+      "type": "library",
+      "version": "0.12.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/shake@0.1.0",
+      "name": "shake",
+      "purl": "pkg:cargo/shake@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/signature@3.0.0",
+      "name": "signature",
+      "purl": "pkg:cargo/signature@3.0.0",
+      "type": "library",
+      "version": "3.0.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/slh-dsa@0.2.0",
+      "name": "slh-dsa",
+      "purl": "pkg:cargo/slh-dsa@0.2.0",
+      "type": "library",
+      "version": "0.2.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/spki@0.8.1",
+      "name": "spki",
+      "purl": "pkg:cargo/spki@0.8.1",
+      "type": "library",
+      "version": "0.8.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/sponge-cursor@0.1.0",
+      "name": "sponge-cursor",
+      "purl": "pkg:cargo/sponge-cursor@0.1.0",
+      "type": "library",
+      "version": "0.1.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/subtle@2.6.1",
+      "name": "subtle",
+      "purl": "pkg:cargo/subtle@2.6.1",
+      "type": "library",
+      "version": "2.6.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/syn@2.0.119",
+      "name": "syn",
+      "purl": "pkg:cargo/syn@2.0.119",
+      "type": "library",
+      "version": "2.0.119"
+    },
+    {
+      "bom-ref": "pkg:cargo/syn@3.0.11",
+      "name": "syn",
+      "purl": "pkg:cargo/syn@3.0.11",
+      "type": "library",
+      "version": "3.0.11"
+    },
+    {
+      "bom-ref": "pkg:cargo/typenum@1.20.1",
+      "name": "typenum",
+      "purl": "pkg:cargo/typenum@1.20.1",
+      "type": "library",
+      "version": "1.20.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/unicode-ident@1.0.27",
+      "name": "unicode-ident",
+      "purl": "pkg:cargo/unicode-ident@1.0.27",
+      "type": "library",
+      "version": "1.0.27"
+    },
+    {
+      "bom-ref": "pkg:cargo/universal-hash@0.6.1",
+      "name": "universal-hash",
+      "purl": "pkg:cargo/universal-hash@0.6.1",
+      "type": "library",
+      "version": "0.6.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/wnaf@0.14.1",
+      "name": "wnaf",
+      "purl": "pkg:cargo/wnaf@0.14.1",
+      "type": "library",
+      "version": "0.14.1"
+    },
+    {
+      "bom-ref": "pkg:cargo/x25519-dalek@3.0.0",
+      "name": "x25519-dalek",
+      "purl": "pkg:cargo/x25519-dalek@3.0.0",
+      "type": "library",
+      "version": "3.0.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerocopy-derive@0.8.66",
+      "name": "zerocopy-derive",
+      "purl": "pkg:cargo/zerocopy-derive@0.8.66",
+      "type": "library",
+      "version": "0.8.66"
+    },
+    {
+      "bom-ref": "pkg:cargo/zerocopy@0.8.66",
+      "name": "zerocopy",
+      "purl": "pkg:cargo/zerocopy@0.8.66",
+      "type": "library",
+      "version": "0.8.66"
+    },
+    {
+      "bom-ref": "pkg:cargo/zeroize@1.9.2",
+      "name": "zeroize",
+      "purl": "pkg:cargo/zeroize@1.9.2",
+      "type": "library",
+      "version": "1.9.2"
+    },
+    {
+      "bom-ref": "pkg:cargo/zeroize_derive@1.5.0",
+      "name": "zeroize_derive",
+      "purl": "pkg:cargo/zeroize_derive@1.5.0",
+      "type": "library",
+      "version": "1.5.0"
+    },
+    {
+      "bom-ref": "pkg:cargo/zmij@1.0.23",
+      "name": "zmij",
+      "purl": "pkg:cargo/zmij@1.0.23",
+      "type": "library",
+      "version": "1.0.23"
+    }
+  ],
+  "dependencies": [
+    {
+      "dependsOn": [
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/inout@0.2.6"
+      ],
+      "ref": "pkg:cargo/aead@0.6.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/aead@0.6.1",
+        "pkg:cargo/aes@0.9.4",
+        "pkg:cargo/cipher@0.5.3",
+        "pkg:cargo/ctr@0.10.1",
+        "pkg:cargo/ctutils@0.4.9",
+        "pkg:cargo/ghash@0.6.0",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/aes-gcm@0.11.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cipher@0.5.3",
+        "pkg:cargo/cpubits@0.1.1",
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/aes@0.9.4"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/autocfg@1.5.2"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/base16ct@1.0.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/base64ct@1.8.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/block-buffer@0.12.3"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/cfg-if@1.0.5"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/cipher@0.5.3",
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/chacha20@0.10.2"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/aead@0.6.1",
+        "pkg:cargo/chacha20@0.10.2",
+        "pkg:cargo/cipher@0.5.3",
+        "pkg:cargo/poly1305@0.9.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/chacha20poly1305@0.11.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/block-buffer@0.12.3",
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/inout@0.2.6"
+      ],
+      "ref": "pkg:cargo/cipher@0.5.3"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/cmov@0.5.4"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/const-oid@0.10.3"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/cpubits@0.1.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/libc@0.2.192"
+      ],
+      "ref": "pkg:cargo/cpufeatures@0.3.2"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cpubits@0.1.1",
+        "pkg:cargo/ctutils@0.4.9",
+        "pkg:cargo/getrandom@0.4.4",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/num-traits@0.2.19",
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/crypto-bigint@0.7.12"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/getrandom@0.4.4",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/rand_core@0.10.1"
+      ],
+      "ref": "pkg:cargo/crypto-common@0.2.2"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cipher@0.5.3"
+      ],
+      "ref": "pkg:cargo/ctr@0.10.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cmov@0.5.4",
+        "pkg:cargo/subtle@2.6.1"
+      ],
+      "ref": "pkg:cargo/ctutils@0.4.9"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.113",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/syn@2.0.119"
+      ],
+      "ref": "pkg:cargo/curve25519-dalek-derive@0.1.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/curve25519-dalek-derive@0.1.1",
+        "pkg:cargo/fiat-crypto@0.3.0",
+        "pkg:cargo/rustc_version@0.4.1",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/curve25519-dalek@5.1.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/const-oid@0.10.3",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/der@0.8.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/block-buffer@0.12.3",
+        "pkg:cargo/const-oid@0.10.3",
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/ctutils@0.4.9",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/digest@0.11.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/der@0.8.3",
+        "pkg:cargo/elliptic-curve@0.14.3",
+        "pkg:cargo/signature@3.0.0",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/ecdsa@0.17.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/base16ct@1.0.0",
+        "pkg:cargo/crypto-bigint@0.7.12",
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/digest@0.11.3",
+        "pkg:cargo/ff@0.14.0",
+        "pkg:cargo/group@0.14.0",
+        "pkg:cargo/hkdf@0.13.0",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/sec1@0.8.1",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/elliptic-curve@0.14.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/subtle@2.6.1"
+      ],
+      "ref": "pkg:cargo/ff@0.14.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/fiat-crypto@0.3.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/libc@0.2.192",
+        "pkg:cargo/r-efi@7.2.0",
+        "pkg:cargo/rand_core@0.10.1"
+      ],
+      "ref": "pkg:cargo/getrandom@0.4.4"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/polyval@0.7.3",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/ghash@0.6.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/ff@0.14.0",
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/subtle@2.6.1"
+      ],
+      "ref": "pkg:cargo/group@0.14.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/hex@0.4.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/hmac@0.13.0"
+      ],
+      "ref": "pkg:cargo/hkdf@0.13.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/digest@0.11.3"
+      ],
+      "ref": "pkg:cargo/hmac@0.13.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/ctutils@0.4.9",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/typenum@1.20.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/hybrid-array@0.4.16"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/hybrid-array@0.4.16"
+      ],
+      "ref": "pkg:cargo/inout@0.2.6"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/itoa@1.0.19"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/hybrid-array@0.4.16"
+      ],
+      "ref": "pkg:cargo/keccak@0.2.4"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/rand_core@0.10.1"
+      ],
+      "ref": "pkg:cargo/kem@0.3.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/libc@0.2.192"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/memchr@2.8.4"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/const-oid@0.10.3",
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/ctutils@0.4.9",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/module-lattice@0.2.7",
+        "pkg:cargo/pkcs8@0.11.0",
+        "pkg:cargo/shake@0.1.0",
+        "pkg:cargo/signature@3.0.0",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/ml-dsa@0.1.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/keccak@0.2.4",
+        "pkg:cargo/kem@0.3.0",
+        "pkg:cargo/module-lattice@0.2.7",
+        "pkg:cargo/pkcs8@0.11.0",
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/sha3@0.12.0",
+        "pkg:cargo/shake@0.1.0",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/ml-kem@0.3.8"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/ctutils@0.4.9",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/num-traits@0.2.19",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/module-lattice@0.2.7"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/autocfg@1.5.2"
+      ],
+      "ref": "pkg:cargo/num-traits@0.2.19"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/ecdsa@0.17.1",
+        "pkg:cargo/elliptic-curve@0.14.3",
+        "pkg:cargo/fiat-crypto@0.3.0",
+        "pkg:cargo/primefield@0.14.0",
+        "pkg:cargo/primeorder@0.14.0"
+      ],
+      "ref": "pkg:cargo/p384@0.14.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/der@0.8.3",
+        "pkg:cargo/spki@0.8.1"
+      ],
+      "ref": "pkg:cargo/pkcs8@0.11.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/universal-hash@0.6.1"
+      ],
+      "ref": "pkg:cargo/poly1305@0.9.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cpubits@0.1.1",
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/universal-hash@0.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/polyval@0.7.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/crypto-bigint@0.7.12",
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/ff@0.14.0",
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/primefield@0.14.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/elliptic-curve@0.14.3",
+        "pkg:cargo/primefield@0.14.0",
+        "pkg:cargo/wnaf@0.14.1"
+      ],
+      "ref": "pkg:cargo/primeorder@0.14.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/unicode-ident@1.0.27"
+      ],
+      "ref": "pkg:cargo/proc-macro2@1.0.113"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.113"
+      ],
+      "ref": "pkg:cargo/quote@1.0.47"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/r-efi@7.2.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/rand_core@0.10.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/semver@1.0.28"
+      ],
+      "ref": "pkg:cargo/rustc_version@0.4.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/base16ct@1.0.0",
+        "pkg:cargo/ctutils@0.4.9",
+        "pkg:cargo/der@0.8.3",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/sec1@0.8.1"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/semver@1.0.28"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/serde_core@1.0.230"
+      ],
+      "ref": "pkg:cargo/serde@1.0.230"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/serde_derive@1.0.230"
+      ],
+      "ref": "pkg:cargo/serde_core@1.0.230"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.113",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/syn@3.0.11"
+      ],
+      "ref": "pkg:cargo/serde_derive@1.0.230"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/itoa@1.0.19",
+        "pkg:cargo/memchr@2.8.4",
+        "pkg:cargo/serde@1.0.230",
+        "pkg:cargo/serde_core@1.0.230",
+        "pkg:cargo/zmij@1.0.23"
+      ],
+      "ref": "pkg:cargo/serde_json@1.0.157"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/digest@0.11.3"
+      ],
+      "ref": "pkg:cargo/sha1@0.11.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/cfg-if@1.0.5",
+        "pkg:cargo/cpufeatures@0.3.2",
+        "pkg:cargo/digest@0.11.3"
+      ],
+      "ref": "pkg:cargo/sha2@0.11.3"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/digest@0.11.3",
+        "pkg:cargo/keccak@0.2.4",
+        "pkg:cargo/sponge-cursor@0.1.0"
+      ],
+      "ref": "pkg:cargo/sha3@0.12.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/digest@0.11.3",
+        "pkg:cargo/keccak@0.2.4",
+        "pkg:cargo/sponge-cursor@0.1.0"
+      ],
+      "ref": "pkg:cargo/shake@0.1.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/digest@0.11.3",
+        "pkg:cargo/rand_core@0.10.1"
+      ],
+      "ref": "pkg:cargo/signature@3.0.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/const-oid@0.10.3",
+        "pkg:cargo/digest@0.11.3",
+        "pkg:cargo/hmac@0.13.0",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/pkcs8@0.11.0",
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/sha2@0.11.3",
+        "pkg:cargo/shake@0.1.0",
+        "pkg:cargo/signature@3.0.0",
+        "pkg:cargo/typenum@1.20.1",
+        "pkg:cargo/zerocopy@0.8.66",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/slh-dsa@0.2.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/base64ct@1.8.3",
+        "pkg:cargo/der@0.8.3"
+      ],
+      "ref": "pkg:cargo/spki@0.8.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/sponge-cursor@0.1.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/subtle@2.6.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.113",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/unicode-ident@1.0.27"
+      ],
+      "ref": "pkg:cargo/syn@2.0.119"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.113",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/unicode-ident@1.0.27"
+      ],
+      "ref": "pkg:cargo/syn@3.0.11"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/typenum@1.20.1"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/unicode-ident@1.0.27"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/crypto-common@0.2.2",
+        "pkg:cargo/ctutils@0.4.9"
+      ],
+      "ref": "pkg:cargo/universal-hash@0.6.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/aes-gcm@0.11.1",
+        "pkg:cargo/chacha20poly1305@0.11.0",
+        "pkg:cargo/getrandom@0.4.4",
+        "pkg:cargo/hex@0.4.3",
+        "pkg:cargo/hmac@0.13.0",
+        "pkg:cargo/ml-dsa@0.1.3",
+        "pkg:cargo/ml-kem@0.3.8",
+        "pkg:cargo/p384@0.14.0",
+        "pkg:cargo/serde_json@1.0.157",
+        "pkg:cargo/sha1@0.11.0",
+        "pkg:cargo/sha2@0.11.3",
+        "pkg:cargo/signature@3.0.0",
+        "pkg:cargo/slh-dsa@0.2.0",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/x25519-dalek@3.0.0",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/usg-ipe@0.1.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/ff@0.14.0",
+        "pkg:cargo/group@0.14.0",
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/primefield@0.14.0"
+      ],
+      "ref": "pkg:cargo/wnaf@0.14.1"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/curve25519-dalek@5.1.1",
+        "pkg:cargo/rand_core@0.10.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ],
+      "ref": "pkg:cargo/x25519-dalek@3.0.0"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.113",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/syn@2.0.119"
+      ],
+      "ref": "pkg:cargo/zerocopy-derive@0.8.66"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/zerocopy-derive@0.8.66"
+      ],
+      "ref": "pkg:cargo/zerocopy@0.8.66"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/zeroize_derive@1.5.0"
+      ],
+      "ref": "pkg:cargo/zeroize@1.9.2"
+    },
+    {
+      "dependsOn": [
+        "pkg:cargo/proc-macro2@1.0.113",
+        "pkg:cargo/quote@1.0.47",
+        "pkg:cargo/syn@2.0.119"
+      ],
+      "ref": "pkg:cargo/zeroize_derive@1.5.0"
+    },
+    {
+      "dependsOn": [],
+      "ref": "pkg:cargo/zmij@1.0.23"
+    }
+  ],
+  "metadata": {
+    "component": {
+      "bom-ref": "pkg:cargo/usg-ipe@0.1.0",
+      "name": "usg-ipe",
+      "type": "library",
+      "version": "0.1.0"
+    }
+  },
+  "specVersion": "1.6",
+  "version": 1
+}
