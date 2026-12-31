@@ -430,6 +430,7 @@ jobs:
             evidence/e1b-arm64.zip
           create-storage-record: false
   release-provenance:
+    name: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'release-provenance' || 'nonrelease-assurance' }}
     if: always()
     needs: [release-assurance-matrix, attest]
     runs-on: ubuntu-24.04
@@ -437,10 +438,16 @@ jobs:
     steps:
       - name: Require the native matrix and signed artifact provenance
         env:
+          RELEASE_PUSH: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
           MATRIX_RESULT: ${{ needs.release-assurance-matrix.result }}
           ATTEST_RESULT: ${{ needs.attest.result }}
         run: |
           set -euo pipefail
-          printf 'matrix=%s attest=%s\n' "$MATRIX_RESULT" "$ATTEST_RESULT"
+          printf 'release_push=%s matrix=%s attest=%s\n' "$RELEASE_PUSH" "$MATRIX_RESULT" "$ATTEST_RESULT"
+          if [[ "$RELEASE_PUSH" != true ]]; then
+            test "$MATRIX_RESULT" = success
+            test "$ATTEST_RESULT" = skipped
+            exit 0
+          fi
           test "$MATRIX_RESULT" = success
           test "$ATTEST_RESULT" = success
