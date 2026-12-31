@@ -1,0 +1,30 @@
+netns=net:[4026532705]
+ike_tcp_connected
+init_transport=tcp
+child_install=1 iv=implicit spi=557421127
+nat_detected local=true esp=udp ike_peer=Some(10.91.61.3:4500)
+audit ChildActivated
+esp_transport=udp
+esp_transport=udp
+esp_transport=udp
+esp_request marker=1 bytes=60 iv_octets=0
+nat_idle_begin
+esp_path_selected=Udp4500
+esp_echo marker=1 bytes=60 iv_octets=0
+nat_idle_expired seconds=32
+child_install=2 iv=implicit spi=1685676004
+audit ChildActivated
+esp_transport=udp
+esp_transport=udp
+esp_transport=udp
+esp_request marker=2 bytes=60 iv_octets=0
+child_delete spi=557421127
+esp_echo marker=2 bytes=60 iv_octets=0
+audit IkeRotated
+ike_rekey old=(9438719746284072634, 12437703359166143202) new=(8772536725052256702, 4210592285826866670)
+esp_transport=udp
+esp_transport=udp
+esp_transport=udp
+esp_request marker=3 bytes=60 iv_octets=0
+esp_echo marker=3 bytes=60 iv_octets=0
+two_node_private_transport_pass

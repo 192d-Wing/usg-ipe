@@ -1,0 +1,36 @@
+netns=net:[4026532828]
+ike_tcp_accepted
+init_transport=tcp
+child_install=1 iv=implicit spi=2469502505
+nat_detected local=false esp=udp ike_peer=Some(10.91.61.1:55001)
+audit ChildActivated
+esp_rejected ingress=Udp(10.91.61.1:55000) saved_esp_peer=10.91.60.2:4500
+bad_tag_rejected=1
+esp_authenticated_mapping old=10.91.60.2:4500 new=10.91.61.1:55000 ike_peer=Some(10.91.61.1:55001)
+esp_received marker=1 bytes=60 iv_octets=0
+esp_transport=udp
+esp_rejected ingress=Udp(10.91.61.1:55000) saved_esp_peer=10.91.61.1:55000
+replay_rejected=1
+nat_keepalive count=1 local=10.91.61.3:4500 remote=10.91.61.1:55000
+child_install=2 iv=implicit spi=2211797146
+audit ChildActivated
+child_delete spi=2469502505
+esp_rejected ingress=Udp(10.91.61.1:55002) saved_esp_peer=10.91.61.1:55000
+bad_tag_rejected=2
+esp_authenticated_mapping old=10.91.61.1:55000 new=10.91.61.1:55002 ike_peer=Some(10.91.61.1:55001)
+esp_received marker=2 bytes=60 iv_octets=0
+esp_transport=udp
+esp_rejected ingress=Udp(10.91.61.1:55000) saved_esp_peer=10.91.61.1:55002
+replay_rejected=2
+nat_keepalive count=2 local=10.91.61.3:4500 remote=10.91.61.1:55002
+audit IkeRotated
+esp_rejected ingress=Udp(10.91.61.1:55002) saved_esp_peer=10.91.61.1:55002
+bad_tag_rejected=3
+esp_authenticated_mapping old=10.91.61.1:55002 new=10.91.61.1:55002 ike_peer=Some(10.91.61.1:55001)
+esp_received marker=3 bytes=60 iv_octets=0
+esp_transport=udp
+esp_rejected ingress=Udp(10.91.61.1:55002) saved_esp_peer=10.91.61.1:55002
+replay_rejected=3
+nat_keepalive count=3 local=10.91.61.3:4500 remote=10.91.61.1:55002
+child_delete spi=2211797146
+two_node_responder_pass

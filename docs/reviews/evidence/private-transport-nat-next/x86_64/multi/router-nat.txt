@@ -1,0 +1,13 @@
+table ip ipe_rt10_nat {
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+		ip saddr 10.91.60.2 ip daddr 10.91.61.3 udp dport 4500 udp length 9 counter packets 3 bytes 87 comment "ESP NAT keepalives"
+	}
+
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		ip saddr 10.91.60.2 ip daddr 10.91.61.3 tcp dport 4500 counter packets 1 bytes 60 snat to 10.91.61.1:55001
+		ip saddr 10.91.60.2 ip daddr 10.91.61.3 udp sport 4500 udp dport 4500 counter packets 1 bytes 88 snat to 10.91.61.1:55000
+		ip saddr 10.91.60.2 ip daddr 10.91.61.3 udp sport 4501 udp dport 4500 counter packets 1 bytes 88 snat to 10.91.61.1:55002
+	}
+}
