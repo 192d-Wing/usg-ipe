@@ -121,7 +121,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   verify-avx512:
-    if: github.event_name == 'workflow_dispatch' && inputs.avx512 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.event_name != 'workflow_dispatch' || inputs.avx512
     needs: verify
     runs-on: ${{ vars.E1B_AVX512_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
@@ -200,8 +200,35 @@ jobs:
           path: evidence/e1b/avx512-execution.txt
           if-no-files-found: warn
           retention-days: 14
+  verify-sse2:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: assurance
+          path: evidence
+      - name: Exercise the exact x86-64 ELF with an SSE2-only CPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user
+          cd evidence/e1b
+          sha256sum --check SHA256SUMS
+          chmod +x linked-provider-check
+          LD_LIBRARY_PATH="$PWD" qemu-x86_64 -cpu core2 -L / ./linked-provider-check --require-sse2-only | tee sse2-execution.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e1b-sse2-execution
+          path: evidence/e1b/sse2-execution.txt
+          if-no-files-found: warn
+          retention-days: 14
   verify-arm64:
-    if: github.event_name == 'workflow_dispatch' && inputs.arm64 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.event_name != 'workflow_dispatch' || inputs.arm64
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
@@ -214,8 +241,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
       - run: cargo fetch --locked
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --offline --all-targets -- -D warnings
       - run: cargo test --locked --offline --release
       - name: Package and exercise the ARM64 production ELF
         shell: bash
@@ -281,27 +310,115 @@ jobs:
           path: evidence/e1b/
           if-no-files-found: error
           retention-days: 14
+  release-assurance-matrix:
+    if: always()
+    needs: [verify, verify-arm64, verify-sse2, verify-avx512]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every native result
+        env:
+          X86_RESULT: ${{ needs.verify.result }}
+          ARM_RESULT: ${{ needs.verify-arm64.result }}
+          SSE2_RESULT: ${{ needs.verify-sse2.result }}
+          AVX_RESULT: ${{ needs.verify-avx512.result }}
+          SOFT_AES: ${{ github.event_name == 'workflow_dispatch' && inputs.soft_aes }}
+        run: |
+          set -euo pipefail
+          printf 'x86=%s arm64=%s sse2=%s avx512=%s soft_aes=%s\n' "$X86_RESULT" "$ARM_RESULT" "$SSE2_RESULT" "$AVX_RESULT" "$SOFT_AES"
+          test "$X86_RESULT" = success
+          test "$ARM_RESULT" = success
+          test "$SSE2_RESULT" = success
+          test "$AVX_RESULT" = success
+          test "$SOFT_AES" != true
   attest:
-    needs: verify
+    needs: [release-assurance-matrix, verify-arm64]
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: assurance
-          path: evidence
+          path: evidence/x86-64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: e1b-arm64
+          path: evidence/arm64
+      - name: Bind both original release artifacts and build inputs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          (cd evidence/x86-64/e1b && sha256sum --check SHA256SUMS)
+          (cd evidence/arm64 && sha256sum --check SHA256SUMS)
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate > evidence/artifacts.json
+          for name in assurance e1b-arm64; do
+            test "$(jq --arg name "$name" '[.artifacts[] | select(.name == $name and .expired == false)] | length' evidence/artifacts.json)" -eq 1
+            id=$(jq -r --arg name "$name" '.artifacts[] | select(.name == $name) | .id' evidence/artifacts.json)
+            digest=$(jq -r --arg name "$name" '.artifacts[] | select(.name == $name) | .digest' evidence/artifacts.json)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            headers=$(mktemp)
+            curl --fail --silent --show-error --dump-header "$headers" \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header 'Accept: application/vnd.github+json' \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" \
+              --output /dev/null
+            archive_url=$(awk 'tolower($1) == "location:" { print $2 }' "$headers" | tr -d '\r')
+            rm -f "$headers"
+            [[ "$archive_url" == https://* ]]
+            curl --fail --silent --show-error --location "$archive_url" --output "evidence/$name.zip"
+            actual=$(sha256sum "evidence/$name.zip" | cut -d' ' -f1)
+            test "$actual" = "${digest#sha256:}"
+          done
+          {
+            printf 'source %s\n' "$GITHUB_SHA"
+            printf 'run %s attempt %s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'workflow %s\n' "$GITHUB_WORKFLOW_REF"
+            sha256sum .github/workflows/assurance.yml Cargo.lock ci/package-linux-x86_64.sh
+            sha256sum evidence/x86-64/e1b/libusg_ipe.so evidence/x86-64/e1b/libusg_ipe.so.debug
+            sha256sum evidence/arm64/libusg_ipe.so evidence/arm64/libusg_ipe.so.debug
+            sha256sum evidence/assurance.zip evidence/e1b-arm64.zip
+            jq -r '.artifacts[] | select(.name == "assurance" or .name == "e1b-arm64") | "artifact \(.name) id=\(.id) digest=\(.digest)"' evidence/artifacts.json | sort
+          } > evidence/release-manifest.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-bundle
+          path: |
+            evidence/release-manifest.txt
+            evidence/assurance.zip
+            evidence/e1b-arm64.zip
+          if-no-files-found: error
+          retention-days: 14
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            evidence/Cargo.lock
-            evidence/cargo.cdx.json
-            evidence/compiler.txt
-            evidence/libusg_ipe.rlib
-            evidence/SHA256SUMS
-            evidence/e1b/*
+            evidence/release-manifest.txt
+            evidence/assurance.zip
+            evidence/e1b-arm64.zip
           create-storage-record: false
+  release-provenance:
+    if: always()
+    needs: [release-assurance-matrix, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require the native matrix and signed artifact provenance
+        env:
+          MATRIX_RESULT: ${{ needs.release-assurance-matrix.result }}
+          ATTEST_RESULT: ${{ needs.attest.result }}
+        run: |
+          set -euo pipefail
+          printf 'matrix=%s attest=%s\n' "$MATRIX_RESULT" "$ATTEST_RESULT"
+          test "$MATRIX_RESULT" = success
+          test "$ATTEST_RESULT" = success
