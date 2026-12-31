@@ -116,6 +116,8 @@ def checked_member(archive, path, prefix, line, checked):
 def check_zip(path, checksums_name, prefix):
     with zipfile.ZipFile(path) as archive:
         safe_zip_members(archive, path)
+        if archive.getinfo(checksums_name).file_size > 65536:
+            fail(f"oversized checksum list in {path.name}")
         checksum_bytes = archive.read(checksums_name)
         if len(checksum_bytes) > 65536:
             fail(f"oversized checksum list in {path.name}")
@@ -155,7 +157,7 @@ def verify_attestation(path, sha):
 
 
 def check_run(sha, run):
-    if not HEX40.fullmatch(sha) or not run.isdecimal():
+    if not HEX40.fullmatch(sha) or not run.isascii() or not run.isdecimal():
         fail("expected a full source SHA and numeric run ID")
     run_data = api(f"actions/runs/{run}")
     if any((
