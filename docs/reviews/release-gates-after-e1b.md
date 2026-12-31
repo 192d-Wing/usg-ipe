@@ -1,0 +1,12 @@
+# Release gates after the E1b reference-profile decision
+
+**Release HOLD.** This earlier evidence check covers candidate `1ba44be4813547c8c86352cec056eb82df3dd2a7`, tree `a5fa181d319f1a61ba4d16c72b00991509926d80`, and the native ARM64 and qualified AVX-512 Linux CI reference profile. E3 was subsequently closed for the exact CI distribution files by [native provenance and independent review](e3-release-provenance-1ba44be.md); the table below records the pre-E3 state.
+
+| Gate | Disposition |
+| --- | --- |
+| E1b synchronous provider and reference-host erasure | Scoped PASS from independent automated reviewer `prf_review`. [Reconciliation](e1b-reconciliation-1ba44be.md) |
+| E3 release provenance | Next actionable blocker for the current CI reference scope. The audited jobs skipped the push-only attestation, and the earlier private-repository push recorded a failure to persist attestations. The current workflow's attestation job consumes the `assurance` package from `verify`. Its subject list does not include the separately uploaded ARM64 package. Native hashes and matched symbols establish which binaries ran. A verified release attestation for the exact distribution artifacts is missing. [Original E3](secure-engineering-v3.md#required-evidence) · [Prior attestation result](e1b-public-ppk.md) |
+| E2 interoperability | Scoped external peer coverage exists. Review the intended release profile against the tested initiator role, peer version and explicit-IV AES-256-GCM/ESN profile before claiming wider support. [Peer remediation](ike-interoperability-remediation.md) |
+| E4 deployment and inherited controls | BLOCKED for a distinct production environment. A production service requires its identified host, effective process policy, collectors, retention and applicable control-owner evidence. [Host/runtime scope](e1b-host-runtime-candidate.md) |
+
+The release engineering owner should define the exact distribution files for each target, tie them to the reviewed revision and build inputs through the authorized signing route, and collect verifiable provenance for both architectures. Include the lockfile, SBOM and compiler identities in the verification record and verify the attestation against the actual release file hashes. An independent reviewer should reproduce that verification and check workflow permissions and input protection. This resolves the concrete evidence gap against E3 and selected CM-2, RA-5 and SR-4 controls. Separate E2 or E4 evidence applies wherever the release claim exceeds the established CI profile.

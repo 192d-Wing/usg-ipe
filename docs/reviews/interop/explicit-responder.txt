@@ -1,0 +1,23 @@
+16[IKE] IKE_SA deleted
+11[CFG] selected proposal: IKE:AES_GCM_16_256/PRF_HMAC_SHA2_384/ECP_384/KE1_ML_KEM_1024
+10[IKE] authentication of 'ipe' with ML_DSA_87 successful
+10[IKE] authentication of 'peer' (myself) with ML_DSA_87 successful
+10[IKE] no acceptable proposal found
+10[ENC] generating IKE_AUTH response 2 [ IDr AUTH N(NO_PROP) ]
+14[ENC] parsed INFORMATIONAL request 3 [ ]
+09[CFG] selected proposal: IKE:AES_GCM_16_256/PRF_HMAC_SHA2_384/ECP_384/KE1_ML_KEM_1024
+15[IKE] authentication of 'ipe' with ML_DSA_87 successful
+15[IKE] authentication of 'peer' (myself) with ML_DSA_87 successful
+15[CFG] selected proposal: ESP:AES_GCM_16_256/EXT_SEQ
+08[CFG] selected proposal: ESP:AES_GCM_16_256/ECP_384/EXT_SEQ/KE1_ML_KEM_1024
+06[ENC] parsed IKE_FOLLOWUP_KE request 4 [ KE N(ADD_KE) ]
+14[ENC] parsed INFORMATIONAL request 5 [ D ]
+14[IKE] rekeyed CHILD_SA lab{5} with SPIs [redacted] with lab{6} with SPIs [redacted]
+09[CFG] selected proposal: IKE:AES_GCM_16_256/PRF_HMAC_SHA2_384/ECP_384/KE1_ML_KEM_1024
+04[ENC] parsed IKE_FOLLOWUP_KE request 7 [ KE N(ADD_KE) ]
+04[IKE] IKE_SA ipe-lab[8] rekeyed
+03[ENC] parsed INFORMATIONAL request 8 [ D ]
+03[IKE] IKE_SA deleted
+  lab: #6, reqid 1, INSTALLED, TUNNEL-in-UDP, ESP:AES_GCM_16-256/ECP_384/KE1_ML_KEM_1024/ESN
+    in 56 bytes 2 packets
+    out 56 bytes 2 packets

@@ -1,0 +1,36 @@
+# E1b gap remediation on native CI
+
+**Decision: scoped PASS for three changes; release HOLD.** Implementation commit `14dd47579e22329342bbbe9fde80f8607c954b0b`, tree `b9f91e8f600375b7498d3257fa957d29ec8a75fe`, on the clean isolated CI branch. Date: 2026-12-31 UTC. Product `Cargo.*`, `src`, `tests`, and `vendor` remain byte-identical to `1ba44be`; the workflow and linked reference-host fixture changed. The dirty main workspace was preserved. [Prior adversarial review](e1b-adversarial-review-1ba44be.md)
+
+## Implementation and evidence
+
+The [assurance workflow](https://github.com/1456055067/usg-ipe/blob/14dd47579e22329342bbbe9fde80f8607c954b0b/.github/workflows/assurance.yml) now schedules ARM64, qualified AVX-512 x86-64 and forced ChaCha SSE2 on ordinary pushes, pull requests and schedules. Manual dispatch retains optional switches. An AVX job fails when CPU/OS support is absent. The privileged synthetic core-routing probe runs only on trusted branch pushes, schedules or requested manual runs, never on pull requests. The user selected hosted x86 with fail-closed AVX behavior.
+
+The [linked reference-host fixture](https://github.com/1456055067/usg-ipe/blob/14dd47579e22329342bbbe9fde80f8607c954b0b/ci/secret_constructors.rs) interrupts entropy after a partial write for ML-DSA-65, ML-DSA-87 and SLH-DSA key construction. It checks provider failure and an empty caller owner. A matching-symbol [GDB witness](https://github.com/1456055067/usg-ipe/blob/14dd47579e22329342bbbe9fde80f8607c954b0b/ci/keygen-entropy-check.py) observes nonzero seed bytes before rejection and zeros in that original owner afterward. This tests entropy failure **before** expansion. It does not inject a panic inside primitive key expansion/public derivation.
+
+The new x86 job builds a distinct production-profile ELF with `--cfg chacha20_backend="sse2"`. The vendored ChaCha compile-time branch includes only SSE2 under that flag. Optimizer inlining removes the named backend symbol, so the final check uses recorded flags, a live ChaCha core symbol, absence of AVX2/software backend symbols and linked behavior. It runs the locked release suite including RFC 8439, full/tail and bad-tag checks, ESP lifecycle and caught-unwind checks.
+
+[Ordinary push run 52907006852](https://github.com/1456055067/usg-ipe/actions/runs/52907006852) passed `verify`, `verify-arm64`, `verify-sse2`, and `verify-avx512` on attempt 2. Attempt 1 AVX failed closed on an AMD EPYC 7763 lacking AVX-512; only that job was retried, against the same x86 package. Attempt 2 used AMD EPYC 9V45 with AVX-512F and OS vector state enabled. The earlier [SSE2 run 52905856634](https://github.com/1456055067/usg-ipe/actions/runs/52905856634) failed before linked checks because it required an optimized-away symbol; it is excluded from SSE2 evidence. Local `cargo fmt --all --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, and `RUSTFLAGS=-Dwarnings cargo test --locked --offline --release` passed (88 tests, one separately guarded stack fixture ignored). Bash syntax and workflow YAML parsing passed.
+
+| Production-profile package | Manifest | Provider SHA-256 | Reference host SHA-256 |
+| --- | --- | --- | --- |
+| ARM64 default | 37/37 verified | `544f3a360b016eeacab0b0211483c7c5838452a8421ba676dff5b8df893a0395` | `b3b3079dea891de07f07812317eef67d6f36c17219176da7270c1a5f1f8080ad` |
+| x86-64 default, reused on AVX-512 | 37/37 verified | `8d99ce9d794c260438d07d2026d7d384df281838394abe65b3b1b9c0c5d2a1cf` | `a607a2e998ea74bb7d82fc14d88ec69473d274062d211b86080bc6182808b944` |
+| x86-64 forced SSE2 | 37/37 verified | `951f8f6c2e44ca01f8bd981452254023a78e838acb74d75d865c7e97bc6744b6` | `9f0e9cbfe5d95da0a23e6d5213153c93f0234b0da5d9803ff198e575ee266cf7` |
+
+The default ARM64 and x86 provider ELFs differ from the earlier reviewed `1ba44be` provider by only generated 16-byte GNU build IDs and four debug-link CRC bytes; both debug ELFs differ only by their build IDs and the packaged Rust runtimes match. The new host ELFs differ because the fixture was linked in. Independent read-only automated reviewer `e1b_gap_reviewer` examined the changed host, its matching artifacts and CI logs; the reviewer gave a scoped PASS for ordinary-CI scheduling, forced SSE2 runtime and partial-entropy original-owner erasure. The reviewer is not a human approver. The final AVX log records 16 rekey faults, 12 prior transitive faults, 216 inbound opens, same-UID debugger denial, signal deferral/consumption and a synthetic crash without a core.
+
+## Gate decisions and remaining findings
+
+| Gap | Result | Limit |
+| --- | --- | --- |
+| E1B-ADV-RECURRENCE | PASS for ordinary-CI execution; BLOCKED for unbypassable release enforcement | Native jobs run on ordinary events and fail closed. Neither branch has required-check protection; hosted AVX placement varies. |
+| E1B-ADV-KEYGEN | PASS for partial-entropy original-owner erasure; BLOCKED for dynamic inner unwind | The natural provider error is witnessed on both architectures. No panic was injected inside the unmodified production ML-DSA/SLH expansion. Existing callback-panic tests run after expansion; static linked cleanup remains separate evidence. |
+| E1B-ADV-BACKEND | PASS, scoped to forced SSE2 ELF | RFC 8439, linked packet/bad-tag, ESP and unwind checks passed with matching symbols. Default runtime dispatch is a distinct profile. |
+| E1B-ADV-OS | N/A for a separate service | The user confirmed no separate deployed service. The CI reference host is the release scope and its own signal/debugger/crash controls passed. A future service reopens this gate. |
+
+**E1B-ADV-RECURRENCE · Medium evidence gap · CI owner.** The workflow executes the matrix, but this private branch has no protected required checks and hosted CPU placement can make a run red. Acceptance for a reusable release gate is a supported required-check policy or equivalent externally pinned release approval plus a qualified native run. This is operational evidence, not a provider defect.
+
+**E1B-ADV-KEYGEN · Medium evidence gap · provider/QA owners.** A synchronous panic *inside* the unmodified production expansion remains unobserved. A CI-only hook in ML-DSA `populate` or SLH WOTS private-chain code would test a different ELF and cannot prove the exact production machine code's unwind path. Acceptance for a broader claim requires a real exact-ELF witness or an explicit independently reviewed scope exclusion. The partial-entropy finding is closed; the broader dynamic claim is not.
+
+The engineering crosswalk uses [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final), [FIPS 205](https://csrc.nist.gov/pubs/fips/205/final), [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439), [RFC 7296](https://www.rfc-editor.org/rfc/rfc7296), and selected [NIST SP 800-53 Rev. 5](https://csrc.nist.gov/pubs/sp/800/53/r5/upd1/final) SC-12, SC-13, SA-11, CM-2 and SR-4 controls. No module validation, tailored baseline or NASA conformance is claimed. Power of Ten screening covers explicit error paths, guarded secret lifetimes and warnings-denied builds. The existing [E1b architecture page](../architecture/e1b-linux-reference-erasure.md) remains the approved data-flow record. Zensical was unavailable locally, so it was not rerendered. Overall release remains **HOLD**; this report neither authorizes deployment nor accepts residual risk.

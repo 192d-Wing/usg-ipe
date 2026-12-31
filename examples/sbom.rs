@@ -2,12 +2,14 @@
 //! including test dependencies and target-specific dependencies.
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::Path;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let metadata: Value = serde_json::from_reader(std::io::stdin().lock())?;
     let packages = metadata["packages"].as_array().expect("packages");
     let root = metadata["resolve"]["root"]
         .as_str()
         .expect("single root crate");
+    let workspace = Path::new(metadata["workspace_root"].as_str().unwrap());
     let mut ids = BTreeMap::new();
     let mut components = BTreeMap::new();
     for pkg in packages {
@@ -16,12 +18,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let version = pkg["version"].as_str().unwrap();
         let purl = format!("pkg:cargo/{name}@{version}");
         let mut entry = json!({"type":"library","bom-ref":purl,"name":name,"version":version});
-        if id != root {
-            assert_eq!(
-                pkg["source"],
-                "registry+https://github.com/rust-lang/crates.io-index"
-            );
+        if pkg["source"] == "registry+https://github.com/rust-lang/crates.io-index" {
             entry["purl"] = json!(purl);
+        } else if id != root {
+            assert!(pkg["source"].is_null());
+            let manifest = Path::new(pkg["manifest_path"].as_str().unwrap());
+            let relative = manifest.strip_prefix(workspace)?;
+            let directory = format!("vendor/{name}-{version}");
+            assert_eq!(relative, Path::new(&directory).join("Cargo.toml"));
+            entry["properties"] = json!([{"name":"usg-ipe:vendored-path","value":directory}]);
         }
         assert!(components.insert(purl.clone(), entry).is_none());
         ids.insert(id, purl);

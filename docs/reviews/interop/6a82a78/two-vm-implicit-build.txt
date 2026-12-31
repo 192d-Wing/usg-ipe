@@ -1,0 +1,17 @@
+source_head=d040b9d623300e411723546c102591cfa87c1427
+source_tree=53d76ce37ced5b87c766ba1922c092821e7377a4
+host_source_sha256=5abdd19f0d2efdc4e3ecc243c66b0e9c8f35d9788b7bb504c2f6ef953bb15d55
+runner_source_sha256=8eeba5e6aa0a9802a03ee6c4f96aa08997d52c474d3cf35aa5a959fdd40908ab
+binary_sha256=9c499f26ecf11d86bc003d12551c86930fe0dd2e518d806756b83842a6c584a8
+binary_file=/Users/jwillman/Dev/usg-ipe/docs/reviews/interop/6a82a78/ike_two_node-two-vm-linux-arm64.elf: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, BuildID[sha1]=741d36d40e0a8c83a730e03c72d37661c925ddde, not stripped
+rust_image=sha256:e65fcdb83de760cfe701408c6f2d31e05dca6f089b9f84110e558baff0ee89c5
+vm_a_boot_id=0bfba154-6c28-45a4-85b8-14b7460c6375
+vm_b_boot_id=81e1061c-21ae-450e-b469-3a90f04c5bcb
+vm_a_address=192.168.104.6
+vm_b_address=192.168.104.7
+vm_a_inner_route=10.80.0.2 from 10.80.0.1 dev ipe0 uid 501 
+vm_b_inner_route=10.80.0.1 from 10.80.0.2 dev ipe0 uid 501 
+vm_a_elf_sha256=9c499f26ecf11d86bc003d12551c86930fe0dd2e518d806756b83842a6c584a8
+vm_b_elf_sha256=9c499f26ecf11d86bc003d12551c86930fe0dd2e518d806756b83842a6c584a8
+initiator_exit=0
+responder_exit=0

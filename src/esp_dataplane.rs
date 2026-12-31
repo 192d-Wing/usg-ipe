@@ -1,11 +1,39 @@
 //! Tunnel-mode ESP. Only the low 32 bits of the ESN are transmitted.
-//! AAD contains SPI || ESN. The implicit IV is the full ESN (RFC 8750).
+//! AAD contains SPI || ESN. The IV is either the full ESN (RFC 8750)
+//! or eight explicit wire octets (RFC 4106 and RFC 7634).
 use crate::{
     crypto::*,
-    ike_fsm::{Action, Child},
-    wire::selectors,
+    ike_fsm::{Action, Child, ChildInstall, DEFAULT_CHILD_CAPACITY, EspIv},
+    wire::{Selector, visit_selectors},
 };
-use std::collections::BTreeMap;
+use hmac::digest::block_api::secret_bytes;
+use zeroize::{Zeroize, Zeroizing};
+
+const HEADER: usize = 8;
+const TAG: usize = 16;
+const MAX_IP: usize = 40 + u16::MAX as usize;
+const EXPLICIT_IV: usize = 8;
+const MAX_ESP: usize = HEADER + EXPLICIT_IV + MAX_IP + 255 + 2 + TAG;
+
+struct PacketOutput<'a> {
+    bytes: &'a mut [u8],
+    committed: bool,
+}
+
+impl PacketOutput<'_> {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PacketOutput<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.bytes.zeroize();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Replay {
     top: u64,
@@ -57,11 +85,12 @@ pub enum Expiry {
 struct Sa {
     inbound: u32,
     outbound: u32,
-    send: Secret,
-    recv: Secret,
+    send: TrafficKey,
+    recv: TrafficKey,
     cipher: Cipher,
-    local: Vec<u8>,
-    remote: Vec<u8>,
+    iv: EspIv,
+    local: SelectorSet,
+    remote: SelectorSet,
     seq: u64,
     replay: Replay,
     created: u64,
@@ -121,40 +150,103 @@ fn flow(ip: &[u8]) -> Result<Flow<'_>> {
         next,
     })
 }
-fn rank(ts: &[u8], ip: &[u8], proto: u8, port: Option<u16>) -> Option<(u32, u32, u32)> {
-    selectors(ts)
-        .ok()?
-        .iter()
+struct TrafficKey {
+    key: Secret,
+    salt: zeroize::Zeroizing<[u8; 4]>,
+}
+impl TrafficKey {
+    fn empty() -> Self {
+        Self {
+            key: Secret::empty(),
+            salt: zeroize::Zeroizing::new([0; 4]),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.key.zeroize();
+        self.salt.zeroize();
+    }
+
+    fn load(&mut self, material: &[u8]) -> Result<()> {
+        let (key, salt) = material.split_at(32);
+        self.key.set_inline(key)?;
+        secret_bytes::copy(&mut *self.salt, salt);
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct PolicySelector {
+    protocol: u8,
+    start_port: u16,
+    end_port: u16,
+    start: [u8; 16],
+    end: [u8; 16],
+    width: usize,
+    prefix: u32,
+}
+impl From<Selector<'_>> for PolicySelector {
+    fn from(s: Selector<'_>) -> Self {
+        let width = s.start.len();
+        let mut start = [0; 16];
+        let mut end = [0; 16];
+        start[..width].copy_from_slice(s.start);
+        end[..width].copy_from_slice(s.end);
+        let mut prefix = 0;
+        for (a, b) in s.start.iter().zip(s.end) {
+            let same = (a ^ b).leading_zeros();
+            prefix += same;
+            if same != 8 {
+                break;
+            }
+        }
+        Self {
+            protocol: s.protocol,
+            start_port: s.start_port,
+            end_port: s.end_port,
+            start,
+            end,
+            width,
+            prefix,
+        }
+    }
+}
+struct SelectorSet {
+    entries: [PolicySelector; 255],
+    len: usize,
+}
+impl SelectorSet {
+    fn compile(bytes: &[u8]) -> Result<Self> {
+        let mut result = Self {
+            entries: [PolicySelector::default(); 255],
+            len: 0,
+        };
+        visit_selectors(bytes, |selector| {
+            result.entries[result.len] = PolicySelector::from(selector);
+            result.len += 1;
+        })
+        .map_err(|_| Error)?;
+        Ok(result)
+    }
+    fn as_slice(&self) -> &[PolicySelector] {
+        &self.entries[..self.len]
+    }
+}
+fn rank(ts: &[PolicySelector], ip: &[u8], proto: u8, port: Option<u16>) -> Option<(u32, u32, u32)> {
+    ts.iter()
         .filter_map(|s| {
-            if ip.len() != s.start.len()
-                || ip < s.start
-                || ip > s.end
+            if ip.len() != s.width
+                || ip < &s.start[..s.width]
+                || ip > &s.end[..s.width]
                 || !(s.protocol == 0 || s.protocol == proto)
+                || ((s.start_port, s.end_port) != (0, 65535)
+                    && !port.is_some_and(|p| (s.start_port..=s.end_port).contains(&p)))
             {
                 return None;
             }
-            if (s.start_port, s.end_port) != (0, 65535)
-                && !port.is_some_and(|p| p >= s.start_port && p <= s.end_port)
-            {
-                return None;
-            }
-            let prefix = s
-                .start
-                .iter()
-                .zip(s.end)
-                .map(|(a, b)| (a ^ b).leading_zeros())
-                .scan(false, |done, n| {
-                    if *done {
-                        return None;
-                    }
-                    *done = n != 8;
-                    Some(n)
-                })
-                .sum();
             Some((
-                prefix,
+                s.prefix,
                 u32::from(s.protocol != 0),
-                65535 - (s.end_port - s.start_port) as u32,
+                u32::from(u16::MAX - (s.end_port - s.start_port)),
             ))
         })
         .max()
@@ -166,11 +258,24 @@ impl Sa {
         } else {
             (&self.remote, &self.local)
         };
-        let a = rank(src, f.from, f.proto, f.ports.map(|p| p.0))?;
-        let b = rank(dst, f.to, f.proto, f.ports.map(|p| p.1))?;
+        let a = rank(src.as_slice(), f.from, f.proto, f.ports.map(|p| p.0))?;
+        let b = rank(dst.as_slice(), f.to, f.proto, f.ports.map(|p| p.1))?;
         Some((a.0 + b.0, a.1 + b.1, a.2 + b.2, self.order))
     }
-    fn crypt(&self, p: &dyn Provider, tx: bool, n: u64, data: &[u8]) -> Result<Vec<u8>> {
+    fn iv_len(&self) -> usize {
+        match self.iv {
+            EspIv::Implicit => 0,
+            EspIv::Explicit => EXPLICIT_IV,
+        }
+    }
+    fn crypt(
+        &self,
+        p: &dyn Provider,
+        tx: bool,
+        n: u64,
+        iv: &[u8; 8],
+        data: &mut [u8],
+    ) -> Result<()> {
         let (spi, sk) = if tx {
             (self.outbound, &self.send)
         } else {
@@ -179,16 +284,10 @@ impl Sa {
         let mut aad = [0; 12];
         aad[..4].copy_from_slice(&spi.to_be_bytes());
         aad[4..].copy_from_slice(&n.to_be_bytes());
-        let mut nonce = aad;
-        nonce[..4].copy_from_slice(&sk.expose()[32..]);
-        p.aead(
-            self.cipher,
-            tx,
-            &Secret::new(&sk.expose()[..32]),
-            &nonce,
-            &aad,
-            data,
-        )
+        let mut nonce = zeroize::Zeroizing::new([0; 12]);
+        nonce[..4].copy_from_slice(&sk.salt[..]);
+        nonce[4..].copy_from_slice(iv);
+        p.aead_in_place(self.cipher, tx, &sk.key, &nonce, &aad, data)
     }
     fn expired(&self, now: u64) -> bool {
         self.bytes >= self.limits.hard_bytes
@@ -207,22 +306,46 @@ impl Sa {
 }
 pub struct Plane<P = RustCrypto> {
     provider: P,
-    sad: BTreeMap<u32, Sa>,
+    sad: Vec<Option<Sa>>,
+    ordered: Vec<(u32, usize)>,
+    limit: usize,
     generation: u64,
 }
 impl<P: Provider> Plane<P> {
     pub fn new(provider: P) -> Self {
         Self {
             provider,
-            sad: BTreeMap::new(),
+            sad: std::iter::repeat_with(|| None)
+                .take(DEFAULT_CHILD_CAPACITY)
+                .collect(),
+            ordered: Vec::with_capacity(DEFAULT_CHILD_CAPACITY),
+            limit: DEFAULT_CHILD_CAPACITY,
             generation: 0,
         }
     }
+    pub fn with_capacity(provider: P, limit: usize) -> Result<Self> {
+        let mut sad = Vec::new();
+        sad.try_reserve_exact(limit).map_err(|_| Error)?;
+        sad.resize_with(limit, || None);
+        let mut ordered = Vec::new();
+        ordered.try_reserve_exact(limit).map_err(|_| Error)?;
+        Ok(Self {
+            provider,
+            sad,
+            ordered,
+            limit,
+            generation: 0,
+        })
+    }
+    fn lookup(&self, spi: u32) -> std::result::Result<usize, usize> {
+        self.ordered.binary_search_by_key(&spi, |(id, _)| *id)
+    }
     pub fn apply(&mut self, action: Action, now: u64, limits: Limits) -> Result<()> {
         match action {
-            Action::InstallChildSa(c) => self.insert(c, now, limits, false),
+            Action::InstallChildSa(c) => self.insert_owned(c, now, limits, false),
             Action::ActivateChildSa(spi) => {
-                let sa = self.sad.get_mut(&spi).ok_or(Error)?;
+                let index = self.lookup(spi).map_err(|_| Error)?;
+                let sa = self.sad[self.ordered[index].1].as_mut().ok_or(Error)?;
                 if sa.expired(now) {
                     return Err(Error);
                 }
@@ -230,80 +353,150 @@ impl<P: Provider> Plane<P> {
                 Ok(())
             }
             Action::DeleteChildSa(spi) => {
-                self.sad.remove(&spi);
+                if let Ok(index) = self.lookup(spi) {
+                    self.remove_at(index);
+                }
                 Ok(())
             }
             _ => Err(Error),
         }
     }
-    /// Install a pre-established SA. For FSM actions use apply, then report Installed.
-    pub fn install(&mut self, c: Child, now: u64, limits: Limits) -> Result<()> {
-        self.insert(c, now, limits, true)
+    fn remove_at(&mut self, index: usize) {
+        let (_, slot) = self.ordered.remove(index);
+        if let Some(sa) = self.sad[slot].as_mut() {
+            // Keep the original key fields initialized and wiped in the free slot.
+            sa.send.clear();
+            sa.recv.clear();
+            sa.active = false;
+            sa.inbound = 0;
+        }
     }
-    fn insert(&mut self, c: Child, now: u64, limits: Limits, active: bool) -> Result<()> {
+    /// Stage a Child SA directly from borrowed IKE delivery.
+    pub fn stage(&mut self, child: ChildInstall<'_>, now: u64, limits: Limits) -> Result<()> {
+        self.insert(&child, now, limits, false)
+    }
+    /// Install a pre-established SA. For FSM actions use stage or apply.
+    pub fn install(&mut self, c: Child, now: u64, limits: Limits) -> Result<()> {
+        self.insert_owned(c, now, limits, true)
+    }
+    fn insert_owned(&mut self, c: Child, now: u64, limits: Limits, active: bool) -> Result<()> {
+        self.insert(
+            &ChildInstall {
+                inbound: c.inbound,
+                outbound: c.outbound,
+                cipher: c.cipher,
+                iv: c.iv,
+                initiator: c.initiator,
+                keymat: c.keymat.as_secret(),
+                tsi: &c.tsi,
+                tsr: &c.tsr,
+            },
+            now,
+            limits,
+            active,
+        )
+    }
+    fn insert(
+        &mut self,
+        c: &ChildInstall<'_>,
+        now: u64,
+        limits: Limits,
+        active: bool,
+    ) -> Result<()> {
         if c.inbound < 256
             || c.outbound < 256
-            || self.sad.contains_key(&c.inbound)
+            || self.ordered.len() >= self.limit
             || limits.soft_secs >= limits.hard_secs
             || limits.soft_bytes >= limits.hard_bytes
             || c.keymat.expose().len() != 72
         {
             return Err(Error);
         }
-        selectors(&c.tsi).map_err(|_| Error)?;
-        selectors(&c.tsr).map_err(|_| Error)?;
+        let Err(index) = self.lookup(c.inbound) else {
+            return Err(Error);
+        };
+        let tsi = SelectorSet::compile(c.tsi)?;
+        let tsr = SelectorSet::compile(c.tsr)?;
         let (i, r) = c.keymat.expose().split_at(36);
         let (send, recv, local, remote) = if c.initiator {
-            (i, r, c.tsi, c.tsr)
+            (i, r, tsi, tsr)
         } else {
-            (r, i, c.tsr, c.tsi)
+            (r, i, tsr, tsi)
         };
         self.generation = self.generation.checked_add(1).ok_or(Error)?;
-        self.sad.insert(
-            c.inbound,
-            Sa {
-                inbound: c.inbound,
-                outbound: c.outbound,
-                send: Secret::new(send),
-                recv: Secret::new(recv),
-                cipher: c.cipher,
-                local,
-                remote,
-                seq: 0,
-                replay: Replay::default(),
-                created: now,
-                limits,
-                bytes: 0,
-                warned: false,
-                order: self.generation,
-                active,
-            },
-        );
+        let slot = self
+            .sad
+            .iter()
+            .position(|entry| entry.as_ref().is_none_or(|sa| sa.inbound == 0))
+            .ok_or(Error)?;
+        let mut destination = ResetOnDrop::new(&mut self.sad[slot]);
+        let sa = destination.value.insert(Sa {
+            inbound: c.inbound,
+            outbound: c.outbound,
+            send: TrafficKey::empty(),
+            recv: TrafficKey::empty(),
+            cipher: c.cipher,
+            iv: c.iv,
+            local,
+            remote,
+            seq: 0,
+            replay: Replay::default(),
+            created: now,
+            limits,
+            bytes: 0,
+            warned: false,
+            order: self.generation,
+            active,
+        });
+        sa.send.load(send)?;
+        sa.recv.load(recv)?;
+        self.ordered.insert(index, (c.inbound, slot));
+        destination.committed = true;
         Ok(())
     }
     pub fn poll(&mut self, now: u64) -> Vec<Expiry> {
         let mut events = vec![];
-        self.sad.retain(|spi, s| {
-            if s.expired(now) {
-                events.push(Expiry::Hard(*spi));
-                return false;
-            }
-            if !s.warned
-                && (s.bytes >= s.limits.soft_bytes
-                    || now.saturating_sub(s.created) >= s.limits.soft_secs)
-            {
-                events.push(Expiry::Soft(*spi));
-                s.warned = true
-            }
-            true
-        });
+        self.poll_with(now, |expiry| events.push(expiry));
         events
     }
+    pub fn poll_with(&mut self, now: u64, mut emit: impl FnMut(Expiry)) {
+        let mut index = 0;
+        while let Some(&(spi, slot)) = self.ordered.get(index) {
+            let Some(sa) = self.sad[slot].as_mut() else {
+                break;
+            };
+            if sa.expired(now) {
+                self.remove_at(index);
+                emit(Expiry::Hard(spi));
+                continue;
+            }
+            if !sa.warned
+                && (sa.bytes >= sa.limits.soft_bytes
+                    || now.saturating_sub(sa.created) >= sa.limits.soft_secs)
+            {
+                sa.warned = true;
+                emit(Expiry::Soft(spi));
+            }
+            index += 1;
+        }
+    }
     pub fn protect(&mut self, ip: &[u8], now: u64) -> Result<Vec<u8>> {
+        let mut packet = Zeroizing::new(vec![0; protected_len(ip.len())? + EXPLICIT_IV]);
+        let length = self.protect_into(ip, now, &mut packet)?;
+        packet.truncate(length);
+        Ok(std::mem::take(&mut *packet))
+    }
+
+    /// Write an ESP packet into caller-owned storage and return its length.
+    /// A buffer of `ip.len() + 37` bytes fits either IV mode.
+    /// After output starts, an error or unwind wipes the used region.
+    pub fn protect_into(&mut self, ip: &[u8], now: u64, output: &mut [u8]) -> Result<usize> {
+        let base_length = protected_len(ip.len())?;
         let f = flow(ip)?;
         let s = self
             .sad
-            .values_mut()
+            .iter_mut()
+            .flatten()
             .filter(|s| s.active)
             .filter_map(|s| Some((s.policy(&f, true)?, s)))
             .max_by_key(|x| x.0)
@@ -312,45 +505,103 @@ impl<P: Provider> Plane<P> {
         if s.expired(now) {
             return Err(Error);
         }
-        let pad = (4 - (ip.len() + 2) % 4) % 4;
-        let mut plain = ip.to_vec();
-        plain.extend(1..=pad as u8);
-        plain.extend([pad as u8, f.next]);
+        let body_start = HEADER + s.iv_len();
+        let length = base_length + s.iv_len();
+        let packet = output.get_mut(..length).ok_or(Error)?;
         s.charge(ip.len())?;
+        // Burn the sequence number before calling the provider.
         s.seq += 1;
-        let mut packet = s.outbound.to_be_bytes().to_vec();
-        packet.extend((s.seq as u32).to_be_bytes());
-        packet.extend(s.crypt(&self.provider, true, s.seq, &plain)?);
-        Ok(packet)
-    }
-    pub fn unprotect(&mut self, packet: &[u8], now: u64) -> Result<Vec<u8>> {
-        if packet.len() < 28 || !packet.len().is_multiple_of(4) {
-            return Err(Error);
+        let output = PacketOutput {
+            bytes: packet,
+            committed: false,
+        };
+        output.bytes[..4].copy_from_slice(&s.outbound.to_be_bytes());
+        output.bytes[4..HEADER].copy_from_slice(&(s.seq as u32).to_be_bytes());
+        let iv = s.seq.to_be_bytes();
+        if s.iv == EspIv::Explicit {
+            output.bytes[HEADER..body_start].copy_from_slice(&iv);
         }
+        let body = &mut output.bytes[body_start..];
+        body[..ip.len()].copy_from_slice(ip);
+        let trailer = body.len() - TAG - 2;
+        let pad = trailer - ip.len();
+        for (offset, byte) in body[ip.len()..trailer].iter_mut().enumerate() {
+            *byte = (offset + 1) as u8;
+        }
+        body[trailer..trailer + 2].copy_from_slice(&[pad as u8, f.next]);
+        s.crypt(&self.provider, true, s.seq, &iv, body)?;
+        output.commit();
+        Ok(length)
+    }
+
+    pub fn unprotect(&mut self, packet: &[u8], now: u64) -> Result<Vec<u8>> {
+        let mut plain = Zeroizing::new(vec![0; protected_body(packet)?.len()]);
+        let length = self.unprotect_into(packet, now, &mut plain)?;
+        plain.truncate(length);
+        Ok(std::mem::take(&mut *plain))
+    }
+
+    /// The scratch region must fit the packet body including the 16-byte tag
+    /// (packet length minus the header and any explicit IV). Returns the inner IP length.
+    /// After output starts, an error or unwind wipes the used region.
+    pub fn unprotect_into(&mut self, packet: &[u8], now: u64, output: &mut [u8]) -> Result<usize> {
+        let body = protected_body(packet)?;
         let spi = u32::from_be_bytes(packet[..4].try_into().map_err(|_| Error)?);
-        let s = self.sad.get_mut(&spi).ok_or(Error)?;
+        let index = self.lookup(spi).map_err(|_| Error)?;
+        let s = self.sad[self.ordered[index].1].as_mut().ok_or(Error)?;
         if s.expired(now) {
             return Err(Error);
         }
-        let n = s.replay.candidate(u32::from_be_bytes(
-            packet[4..8].try_into().map_err(|_| Error)?,
-        ))?;
-        let mut plain = s.crypt(&self.provider, false, n, &packet[8..])?;
-        let next = plain.pop().ok_or(Error)?;
-        let pad = plain.pop().ok_or(Error)?;
-        let len = plain.len().checked_sub(pad as usize).ok_or(Error)?;
-        if !plain[len..].iter().copied().eq(1..=pad) {
+        let low = u32::from_be_bytes(packet[4..HEADER].try_into().map_err(|_| Error)?);
+        let n = s.replay.candidate(low)?;
+        let (wire_iv, body) = body.split_at_checked(s.iv_len()).ok_or(Error)?;
+        if body.len() < TAG + 4 {
             return Err(Error);
         }
-        plain.truncate(len);
-        let f = flow(&plain)?;
-        if next != f.next || s.policy(&f, false).is_none() {
-            return Err(Error);
-        }
-        s.charge(len)?;
+        let iv = if s.iv == EspIv::Explicit {
+            wire_iv.try_into().map_err(|_| Error)?
+        } else {
+            n.to_be_bytes()
+        };
+        let plain = output.get_mut(..body.len()).ok_or(Error)?;
+        let output = PacketOutput {
+            bytes: plain,
+            committed: false,
+        };
+        output.bytes.copy_from_slice(body);
+        s.crypt(&self.provider, false, n, &iv, output.bytes)?;
+        let length = validate_inner(s, &output.bytes[..body.len() - TAG])?;
+        output.bytes[length..].zeroize();
         s.replay.commit(n);
-        Ok(plain)
+        output.commit();
+        Ok(length)
     }
+}
+
+fn protected_len(inner: usize) -> Result<usize> {
+    if inner > MAX_IP {
+        return Err(Error);
+    }
+    Ok(HEADER + (inner + 2).next_multiple_of(4) + TAG)
+}
+fn protected_body(packet: &[u8]) -> Result<&[u8]> {
+    if !(HEADER + TAG + 4..=MAX_ESP).contains(&packet.len()) || !packet.len().is_multiple_of(4) {
+        return Err(Error);
+    }
+    Ok(&packet[HEADER..])
+}
+fn validate_inner(sa: &mut Sa, plaintext: &[u8]) -> Result<usize> {
+    let (body, [pad, next]) = plaintext.split_last_chunk::<2>().ok_or(Error)?;
+    let length = body.len().checked_sub(*pad as usize).ok_or(Error)?;
+    if !body[length..].iter().copied().eq(1..=*pad) {
+        return Err(Error);
+    }
+    let f = flow(&body[..length])?;
+    if *next != f.next || sa.policy(&f, false).is_none() {
+        return Err(Error);
+    }
+    sa.charge(length)?;
+    Ok(length)
 }
 #[cfg(test)]
 mod tests {

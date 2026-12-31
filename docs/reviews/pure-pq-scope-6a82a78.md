@@ -1,0 +1,34 @@
+# Standalone post-quantum IKEv2 profile assessment
+
+**Decision, 2026-12-31 UTC:** The library has a scoped **PASS** for a KEM-only public-key path using ML-KEM-768 and PQ signature authentication. A released pure-PQ profile is **BLOCKED** pending a full ML-KEM-1024 standalone lifecycle test where claimed, a transport/PMTU plan, and independent peer evidence. This assessment does not change the signed Explicit IV hybrid initiator release profile.
+
+## Scope and snapshot
+
+Here “pure PQ” means no traditional P-384 or X25519 public-key exchange and no traditional public-key signature in IKEv2. The profile still uses symmetric AEAD, HMAC PRF and hash functions. A single `Config.groups = vec![Group::Kem768]` or `vec![Group::Kem1024]` with a PQ `Scheme` represents that configuration. PPK may be absent; it is a separate symmetric defense option. The supported PQ schemes are ML-DSA-65, ML-DSA-87 and SLH-DSA-SHA2-256s with pinned raw peer public keys. PKIX certificate-chain validation is outside this profile.
+
+Protocol inputs in isolated checkout `d040b9d623300e411723546c102591cfa87c1427` have an empty `git diff --exit-code 6a82a785be6c0929c16f9045e1e7d2bc70e21802 -- Cargo.toml Cargo.lock src tests vendor`. The main workspace is dirty and was not used as a release snapshot. Codex reviewed the configuration, KEM role validation and tests. Independent read-only automated reviewer `pure_pq_scope_review` separately checked the code and focused locked release tests. No human reviewer or external pure-PQ peer participated. No other IKE/ESP implementation source was consulted.
+
+## Evidence matrix
+
+| Gate | Evidence | Result and limit |
+| --- | --- | --- |
+| KEM-only configuration | `src/crypto.rs:150-165` defines ML-KEM-768/1024 and PQ signature schemes. `src/ike_fsm.rs:975-990` accepts one unique KEM group. `src/wire.rs:630-639` checks role-specific KEM body sizes. | PASS for code-path admission without a traditional KEX. A single group does not require ADDKE follow-up. |
+| ML-KEM-768 with ML-DSA-87 | `tests/tunnel.rs:325-335` runs `standalone_and_multiple` with `vec![Group::Kem768]` and the test helper's `Scheme::Ml87`, no PPK. | PASS locally for IKE setup and IKE rekey. Both endpoints use the same implementation. |
+| ML-KEM-768 with SLH-DSA-SHA2-256s | `tests/tunnel.rs:1444-1524` includes a standalone `Group::Kem768` lifecycle with SLH signing, fragmented setup, Child and IKE rekeys, bidirectional ESP and zero-allocation measurement. | PASS for the measured local lifecycle. |
+| ML-KEM-1024 standalone | `tests/kat.rs:442-492,669-699` checks official ML-KEM-1024 key generation, encapsulation and decapsulation outputs; `tests/codec.rs:168-180` checks role-specific KE lengths. The same `Group::Kem1024` implementation is available as the first group. | PARTIAL: primitive KAT, wire check and static path evidence, but no complete KEM-1024-only IKE negotiation/rekey/ESP test in this candidate. |
+| Other PQ signatures in KEM-only IKE | `tests/kat.rs:493-523,700-723,740-761` cover selected ML-DSA-65/87 and SLH-DSA-SHA2-256s outputs. `src/wire.rs:518-557` encodes authentication identifiers. | PARTIAL across combinations: KATs are not an end-to-end test of every KEM/signature pairing. |
+| Independent peer and release artifacts | [E2 external profile](e2-explicit-initiator-6a82a78.md) is hybrid ECP-384 + ML-KEM-1024 with ML-DSA-87. [E3 bundle](e3-release-provenance-6a82a78.md) binds that candidate. | BLOCKED for standalone-PQ interoperability and release-profile expansion. No external peer or live signed-ELF pure-PQ session is recorded. |
+
+The isolated checkout passed `cargo fmt --all -- --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, and `RUSTFLAGS=-Dwarnings cargo test --locked --offline --release`; one separately guarded stack fixture was ignored. The independent reviewer also passed the focused standalone and lifecycle tests. Existing [KATs](rfc-profile-coverage-6a82a78.md) compare selected official outputs; they do not establish a validated cryptographic module.
+
+## Transport and normative boundary
+
+[ML-KEM IKE draft 09 §2.1](https://datatracker.ietf.org/doc/html/draft-ietf-ipsecme-ikev2-mlkem-09) permits ML-KEM-768/1024 in `IKE_SA_INIT` when reliable transport is used or sufficient path MTU is guaranteed. It advises against using them over UDP without PMTU discovery on paths with unknown or restricted MTU, because `IKE_SA_INIT` cannot use [RFC 7383](https://www.rfc-editor.org/rfc/rfc7383.html) IKE fragmentation. The library's TCP record framing has local evidence, but no independent live TCP exchange; the host owns socket fallback. [PQC auth draft 12](https://datatracker.ietf.org/doc/html/draft-ietf-ipsecme-ikev2-pqc-auth-12) requires Identity hash negotiation for the relevant signatures; the library advertises and checks value 5 in `src/ike_fsm.rs:1485,1732-1736`. These are active drafts rather than final RFCs. [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final), [204](https://csrc.nist.gov/pubs/fips/204/final) and [205](https://csrc.nist.gov/pubs/fips/205/final) define the primitives, not an IKEv2 interoperability claim.
+
+This provides selected SP 800-53 Rev. 5 SC-12/SC-13 and SA-11 engineering evidence inside the library boundary. It does not supply a tailored system baseline, independent peer authentication, deployment host controls or a NASA Power of Ten approval. The previous [release assessment](e4-final-release-scope-6a82a78.md) remains on HOLD.
+
+## Findings and acceptance
+
+**PQ-ONLY-1 · Evidence gap · Medium · Protocol/QA owner.** ML-KEM-1024 has KATs and a reachable standalone first-group path, but no full KEM-1024-only lifecycle fixture. Impact: a claim that every supported pure-PQ group has been exercised through setup, both rekeys and ESP is unsupported. Requirement: tested standalone key exchange and authenticated lifecycle for each claimed group/signature profile. Corrective action: add positive and malformed-input tests for ML-KEM-1024 alone, with fragmented PQ authentication, both rekeys, ESP and rollback. Acceptance: locked release and native CI evidence plus independent re-review. Re-review status: BLOCKED pending test evidence.
+
+**PQ-ONLY-2 · Evidence/operational gap · Medium · Transport and interoperability owner.** ML-KEM-768/1024 `IKE_SA_INIT` can exceed ordinary UDP path MTU and cannot use encrypted IKE fragmentation there. Impact: pure-PQ negotiation may fail on unknown or restricted paths even when the local test passes. Requirement: the ML-KEM IKE draft's transport guidance and external interoperability for any release claim. Corrective action: define guaranteed PMTU or verify reliable IKE transport and fallback on target hosts; run a pinned independent pure-PQ peer across the selected transport, then both rekeys and ESP. Acceptance: retained path/transport and peer traces, artifact identity and independent review. Re-review status: BLOCKED for a released pure-PQ profile.

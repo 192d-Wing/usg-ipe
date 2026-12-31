@@ -3,6 +3,27 @@ on:
   pull_request:
   push:
   workflow_dispatch:
+    inputs:
+      avx512:
+        description: Require a native AVX-512F run of the packaged ELF
+        type: boolean
+        default: false
+      arm64:
+        description: Build and exercise a native ARM64 Linux production ELF
+        type: boolean
+        default: false
+      host_context:
+        description: Verify synthetic OS context controls on the packaged reference host
+        type: boolean
+        default: false
+      hardware_gcm:
+        description: Require hardware AES-GCM and GHASH in packaged execution checks
+        type: boolean
+        default: false
+      soft_aes:
+        description: Force the software AES backend in both native production builds
+        type: boolean
+        default: false
   schedule:
     - cron: '17 4 * * 1'
 permissions:
@@ -13,7 +34,9 @@ jobs:
     timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: 1.100.0
-      RUSTFLAGS: -Dwarnings
+      RUSTFLAGS: ${{ github.event_name == 'workflow_dispatch' && inputs.soft_aes && '-Dwarnings --cfg aes_backend="soft"' || '-Dwarnings' }}
+      REQUIRE_HARDWARE_GCM: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware_gcm }}
+      REQUIRE_SOFT_AES: ${{ github.event_name == 'workflow_dispatch' && inputs.soft_aes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,10 +59,226 @@ jobs:
           rustc -vV > evidence/compiler.txt
           cd evidence
           sha256sum Cargo.lock cargo.cdx.json compiler.txt libusg_ipe.rlib > SHA256SUMS
+      - name: Package and exercise the x86-64 production ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -sm)" = 'Linux x86_64'
+          bash ci/package-linux-x86_64.sh evidence/e1b
+          cd evidence/e1b
+          sha256sum --check SHA256SUMS
+          LD_LIBRARY_PATH="$PWD" ldd ./linked-provider-check | tee resolved-dependencies.txt
+          grep -F "libusg_ipe.so => $PWD/libusg_ipe.so (" resolved-dependencies.txt
+          args=()
+          if [[ "$REQUIRE_SOFT_AES" == true ]]; then args+=(--require-soft-aes); fi
+          if [[ "$REQUIRE_HARDWARE_GCM" == true ]]; then args+=(--require-hardware-gcm); fi
+          {
+            uname -smr
+            lscpu
+            getconf GNU_LIBC_VERSION
+            readelf -h -n -d libusg_ipe.so
+            LD_LIBRARY_PATH="$PWD" ./linked-provider-check "${args[@]}"
+            chmod +x host-keymat-check
+            LD_LIBRARY_PATH="$PWD" ldd ./host-keymat-check | grep -F "libusg_ipe.so => $PWD/libusg_ipe.so ("
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check lifecycle
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check rollback-and-unwind
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check initiator-final-rekey-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check child-delete-unwind
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check owned-keymat
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check skeyseed-width
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check intermediate-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check init-prf-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check cookie-prf-width
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check auth-identity-mac
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check ppk
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check esp-scratch
+            if ! command -v gdb >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends gdb
+            fi
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x portable-ghash-check.py --args ./linked-provider-check --portable-ghash-kat
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x ml-dsa-attempt-check.py --args ./linked-provider-check --exercise-ml-dsa-attempts
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x rekey-erasure-check.py --args ./host-keymat-check rekey-erasure-witness
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x transitive-unwind-check.py --args ./host-keymat-check transitive-unwind
+            mapfile -t g_offsets < ml-kem-g-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./keccak-leaf-check ./libusg_ipe.so "$(cat keccak-leaf-offset.txt)" "${g_offsets[@]}"
+            mapfile -t sha256_offsets < sha256-leaf-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./sha256-leaf-check ./libusg_ipe.so "${sha256_offsets[@]}"
+            mapfile -t sha512_offsets < sha512-leaf-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./sha512-leaf-check ./libusg_ipe.so "${sha512_offsets[@]}"
+            mapfile -t ml_dsa_hint_offsets < ml-dsa-hint-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./ml-dsa-hint-check ./libusg_ipe.so "${ml_dsa_hint_offsets[@]}"
+            LD_LIBRARY_PATH="$PWD" ./ml-kem-ntt-check ./libusg_ipe.so "$(cat ml-kem-ntt-offset.txt)"
+            LD_LIBRARY_PATH="$PWD" ./curve-leaf-check ./libusg_ipe.so "$(cat curve-leaf-offset.txt)"
+            LD_LIBRARY_PATH="$PWD" ./ml-kem-arithmetic-check ./libusg_ipe.so "$(cat ml-kem-arithmetic-offset.txt)"
+          } | tee execution.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
           name: assurance
           path: evidence/
+          if-no-files-found: error
+          retention-days: 14
+  verify-avx512:
+    if: github.event_name == 'workflow_dispatch' && inputs.avx512 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: verify
+    runs-on: ${{ vars.E1B_AVX512_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 10
+    env:
+      CHECK_HOST_CONTEXT: ${{ inputs.host_context }}
+      REQUIRE_HARDWARE_GCM: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware_gcm }}
+      REQUIRE_SOFT_AES: ${{ inputs.soft_aes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.host_context
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: assurance
+          path: evidence
+      - name: Validate the exact production ELF with AVX-512 enabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -sm)" = 'Linux x86_64'
+          cd evidence/e1b
+          sha256sum --check SHA256SUMS
+          chmod +x linked-provider-check keccak-leaf-check sha256-leaf-check sha512-leaf-check ml-dsa-hint-check ml-kem-ntt-check curve-leaf-check ml-kem-arithmetic-check
+          args=(--require-avx512)
+          if [[ "$REQUIRE_SOFT_AES" == true ]]; then args+=(--require-soft-aes); fi
+          if [[ "$REQUIRE_HARDWARE_GCM" == true ]]; then args+=(--require-hardware-gcm); fi
+          {
+            uname -smr
+            lscpu
+            LD_LIBRARY_PATH="$PWD" ldd ./linked-provider-check | tee resolved-avx512-dependencies.txt
+            grep -F "libusg_ipe.so => $PWD/libusg_ipe.so (" resolved-avx512-dependencies.txt
+            LD_LIBRARY_PATH="$PWD" ./linked-provider-check "${args[@]}"
+            chmod +x host-keymat-check
+            LD_LIBRARY_PATH="$PWD" ldd ./host-keymat-check | grep -F "libusg_ipe.so => $PWD/libusg_ipe.so ("
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check lifecycle
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check rollback-and-unwind
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check initiator-final-rekey-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check child-delete-unwind
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check owned-keymat
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check skeyseed-width
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check intermediate-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check init-prf-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check cookie-prf-width
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check auth-identity-mac
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check ppk
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check esp-scratch
+            if ! command -v gdb >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends gdb
+            fi
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x portable-ghash-check.py --args ./linked-provider-check --portable-ghash-kat
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x ml-dsa-attempt-check.py --args ./linked-provider-check --exercise-ml-dsa-attempts
+            E1B_REKEY_REQUIRE_AVX512=1 LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x rekey-erasure-check.py --args ./host-keymat-check rekey-erasure-witness
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x transitive-unwind-check.py --args ./host-keymat-check transitive-unwind
+            mapfile -t g_offsets < ml-kem-g-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./keccak-leaf-check ./libusg_ipe.so "$(cat keccak-leaf-offset.txt)" --require-accelerated "${g_offsets[@]}"
+            mapfile -t sha256_offsets < sha256-leaf-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./sha256-leaf-check ./libusg_ipe.so "${sha256_offsets[@]}" --require-accelerated
+            mapfile -t sha512_offsets < sha512-leaf-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./sha512-leaf-check ./libusg_ipe.so "${sha512_offsets[@]}" --require-accelerated
+            mapfile -t ml_dsa_hint_offsets < ml-dsa-hint-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./ml-dsa-hint-check ./libusg_ipe.so "${ml_dsa_hint_offsets[@]}"
+            LD_LIBRARY_PATH="$PWD" ./ml-kem-ntt-check ./libusg_ipe.so "$(cat ml-kem-ntt-offset.txt)"
+            LD_LIBRARY_PATH="$PWD" ./curve-leaf-check ./libusg_ipe.so "$(cat curve-leaf-offset.txt)"
+            LD_LIBRARY_PATH="$PWD" ./ml-kem-arithmetic-check ./libusg_ipe.so "$(cat ml-kem-arithmetic-offset.txt)"
+            if [[ "$CHECK_HOST_CONTEXT" == true ]]; then
+              bash "$GITHUB_WORKSPACE/ci/check-os-context.sh" ./host-keymat-check
+            fi
+          } | tee avx512-execution.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e1b-avx512-execution-${{ github.run_attempt }}
+          path: evidence/e1b/avx512-execution.txt
+          if-no-files-found: warn
+          retention-days: 14
+  verify-arm64:
+    if: github.event_name == 'workflow_dispatch' && inputs.arm64 && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      CHECK_HOST_CONTEXT: ${{ inputs.host_context }}
+      RUSTUP_TOOLCHAIN: 1.100.0
+      RUSTFLAGS: ${{ inputs.soft_aes && '-Dwarnings --cfg aes_backend="soft"' || '-Dwarnings' }}
+      REQUIRE_HARDWARE_GCM: ${{ github.event_name == 'workflow_dispatch' && inputs.hardware_gcm }}
+      REQUIRE_SOFT_AES: ${{ inputs.soft_aes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo fetch --locked
+      - run: cargo test --locked --offline --release
+      - name: Package and exercise the ARM64 production ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -sm)" = 'Linux aarch64'
+          bash ci/package-linux-x86_64.sh evidence/e1b aarch64-unknown-linux-gnu
+          cd evidence/e1b
+          sha256sum --check SHA256SUMS
+          LD_LIBRARY_PATH="$PWD" ldd ./linked-provider-check | tee resolved-dependencies.txt
+          grep -F "libusg_ipe.so => $PWD/libusg_ipe.so (" resolved-dependencies.txt
+          args=()
+          if [[ "$REQUIRE_SOFT_AES" == true ]]; then args+=(--require-soft-aes); fi
+          if [[ "$REQUIRE_HARDWARE_GCM" == true ]]; then args+=(--require-hardware-gcm); fi
+          {
+            uname -smr
+            lscpu
+            getconf GNU_LIBC_VERSION
+            readelf -h -n -d libusg_ipe.so
+            LD_LIBRARY_PATH="$PWD" ./linked-provider-check "${args[@]}"
+            chmod +x host-keymat-check
+            LD_LIBRARY_PATH="$PWD" ldd ./host-keymat-check | grep -F "libusg_ipe.so => $PWD/libusg_ipe.so ("
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check lifecycle
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check rollback-and-unwind
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check initiator-final-rekey-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check child-delete-unwind
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check owned-keymat
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check skeyseed-width
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check intermediate-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check init-prf-rollback
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check cookie-prf-width
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check auth-identity-mac
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check ppk
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check esp-scratch
+            if ! command -v gdb >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends gdb
+            fi
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x portable-ghash-check.py --args ./linked-provider-check --portable-ghash-kat
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x ml-dsa-attempt-check.py --args ./linked-provider-check --exercise-ml-dsa-attempts
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x rekey-erasure-check.py --args ./host-keymat-check rekey-erasure-witness
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x transitive-unwind-check.py --args ./host-keymat-check transitive-unwind
+            mapfile -t g_offsets < ml-kem-g-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./keccak-leaf-check ./libusg_ipe.so "$(cat keccak-leaf-offset.txt)" --require-accelerated "${g_offsets[@]}"
+            mapfile -t sha256_offsets < sha256-leaf-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./sha256-leaf-check ./libusg_ipe.so "${sha256_offsets[@]}" --require-accelerated
+            mapfile -t sha512_offsets < sha512-leaf-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./sha512-leaf-check ./libusg_ipe.so "${sha512_offsets[@]}" --require-accelerated
+            mapfile -t ml_dsa_hint_offsets < ml-dsa-hint-offsets.txt
+            LD_LIBRARY_PATH="$PWD" ./ml-dsa-hint-check ./libusg_ipe.so "${ml_dsa_hint_offsets[@]}"
+            LD_LIBRARY_PATH="$PWD" ./ml-kem-ntt-check ./libusg_ipe.so "$(cat ml-kem-ntt-offset.txt)"
+            LD_LIBRARY_PATH="$PWD" ./curve-leaf-check ./libusg_ipe.so "$(cat curve-leaf-offset.txt)"
+            LD_LIBRARY_PATH="$PWD" ./ml-kem-arithmetic-check ./libusg_ipe.so "$(cat ml-kem-arithmetic-offset.txt)"
+            if [[ "$CHECK_HOST_CONTEXT" == true ]]; then
+              bash "$GITHUB_WORKSPACE/ci/check-os-context.sh" ./host-keymat-check
+            fi
+          } | tee execution.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: e1b-arm64
+          path: evidence/e1b/
           if-no-files-found: error
           retention-days: 14
   attest:
@@ -58,5 +297,11 @@ jobs:
           path: evidence
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: 'evidence/*'
+          subject-path: |
+            evidence/Cargo.lock
+            evidence/cargo.cdx.json
+            evidence/compiler.txt
+            evidence/libusg_ipe.rlib
+            evidence/SHA256SUMS
+            evidence/e1b/*
           create-storage-record: false

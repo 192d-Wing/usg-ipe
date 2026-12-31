@@ -1,0 +1,2 @@
+net.netfilter.nf_conntrack_udp_timeout = 25
+net.netfilter.nf_conntrack_udp_timeout_stream = 25

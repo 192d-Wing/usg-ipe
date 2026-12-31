@@ -1,0 +1,25 @@
+netns=net:[4026534331]
+ike_tcp_accepted
+child_install=1 iv=implicit spi=3633487648
+audit ChildActivated
+bad_tag_rejected=1
+esp_received marker=1 bytes=60 iv_octets=0
+esp_transport=tcp
+replay_rejected=1
+udp_esp_discarded
+child_install=2 iv=implicit spi=4232227641
+audit ChildActivated
+child_delete spi=3633487648
+bad_tag_rejected=2
+esp_received marker=2 bytes=60 iv_octets=0
+esp_transport=tcp
+replay_rejected=2
+udp_esp_discarded
+audit IkeRotated
+bad_tag_rejected=3
+esp_received marker=3 bytes=60 iv_octets=0
+esp_transport=tcp
+replay_rejected=3
+udp_esp_discarded
+child_delete spi=4232227641
+two_node_responder_pass

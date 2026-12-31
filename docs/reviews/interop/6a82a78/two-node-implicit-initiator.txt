@@ -1,0 +1,15 @@
+netns=net:[4026534339]
+child_install=1 iv=implicit spi=2539239476
+audit ChildActivated
+esp_request marker=1 bytes=60 iv_octets=0
+esp_echo marker=1 bytes=60 iv_octets=0
+child_install=2 iv=implicit spi=4222876515
+audit ChildActivated
+esp_request marker=2 bytes=60 iv_octets=0
+child_delete spi=2539239476
+esp_echo marker=2 bytes=60 iv_octets=0
+audit IkeRotated
+ike_rekey old=(7307418573022295831, 16421688646344376781) new=(517504407490467348, 1968883653597375505)
+esp_request marker=3 bytes=60 iv_octets=0
+esp_echo marker=3 bytes=60 iv_octets=0
+two_node_implicit_iv_pass

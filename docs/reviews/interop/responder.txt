@@ -1,0 +1,10 @@
+12[CFG] selected proposal: IKE:AES_GCM_16_256/PRF_HMAC_SHA2_384/ECP_384/KE1_ML_KEM_1024
+11[ENC] received fragment #2 of 2, reassembled fragmented IKE message (1633 bytes)
+13[ENC] received fragment #5 of 5, reassembled fragmented IKE message (4801 bytes)
+13[IKE] authentication of 'ipe' with ML_DSA_87 successful
+13[IKE] authentication of 'peer' (myself) with ML_DSA_87 successful
+13[CFG] received proposals: ESP:(30)_256/EXT_SEQ
+13[CFG] configured proposals: ESP:AES_GCM_16_256/ECP_384/EXT_SEQ/KE1_ML_KEM_1024
+13[IKE] no acceptable proposal found
+13[ENC] generating IKE_AUTH response 2 [ IDr AUTH N(NO_PROP) ]
+	 SAD count 0

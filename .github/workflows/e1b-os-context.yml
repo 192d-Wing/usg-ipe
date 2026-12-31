@@ -1,0 +1,107 @@
+name: E1b Linux OS context
+on:
+  workflow_dispatch:
+    inputs:
+      counter_audit:
+        description: Verify AES-GCM counter cleanup on hardware and forced software builds
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  reference:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    name: Reference ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ARM64
+            runner: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+          - target: AVX-512
+            runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and verify the reference host and provider on the same runner
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.0
+          RUSTFLAGS: -Dwarnings
+          TARGET: ${{ matrix.triple }}
+          COUNTER_AUDIT: ${{ inputs.counter_audit }}
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          cargo fetch --locked
+          bash ci/package-linux-x86_64.sh evidence/linked "$TARGET"
+          bash ci/check-reference-elf.sh evidence/linked | tee evidence/reference-elf.txt
+          if [[ $COUNTER_AUDIT == true ]]; then
+            LD_LIBRARY_PATH="$PWD/evidence/linked" evidence/linked/linked-provider-check --require-hardware-gcm |
+              tee evidence/hardware-counter.txt
+            cargo test --locked --offline --profile production --test kat | tee evidence/hardware-kat.txt
+            export RUSTFLAGS='-Dwarnings --cfg aes_backend="soft"'
+            bash ci/package-linux-x86_64.sh evidence/soft "$TARGET"
+            bash ci/check-reference-elf.sh evidence/soft | tee evidence/soft-reference-elf.txt
+            LD_LIBRARY_PATH="$PWD/evidence/soft" evidence/soft/linked-provider-check --require-soft-aes |
+              tee evidence/soft-counter.txt
+            cargo test --locked --offline --profile production --test kat | tee evidence/soft-kat.txt
+          fi
+      - name: Test synthetic Linux capture and the linked host policy
+        shell: bash
+        run: |
+          { git rev-parse HEAD; bash ci/check-os-context.sh evidence/linked/host-keymat-check; } | tee evidence/os-context.txt
+      - name: Verify rekey Message ID exhaustion in the production profile
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.0
+          RUSTFLAGS: -Dwarnings -C link-arg=-Wl,--build-id=uuid
+        run: |
+          cargo test --locked --offline --profile production --lib --no-run --message-format=json > "$RUNNER_TEMP/rekey-test.json"
+          executable=$(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' "$RUNNER_TEMP/rekey-test.json")
+          objcopy --only-keep-debug "$executable" evidence/rekey-exhaustion.debug
+          objcopy --strip-debug --add-gnu-debuglink=evidence/rekey-exhaustion.debug "$executable" evidence/rekey-exhaustion
+          {
+            git rev-parse HEAD
+            rustc -vV
+            id=$(readelf -n evidence/rekey-exhaustion | awk '/Build ID:/ { print $3 }')
+            test -n "$id"
+            test "$id" = "$(readelf -n evidence/rekey-exhaustion.debug | awk '/Build ID:/ { print $3 }')"
+            printf 'Build ID %s\n' "$id"
+            sha256sum evidence/rekey-exhaustion evidence/rekey-exhaustion.debug
+            evidence/rekey-exhaustion ike_fsm::peer_tests::rekey_message_id_exhaustion
+          } | tee evidence/rekey-exhaustion.txt
+          evidence/rekey-exhaustion auth_keys_retire_and_stay_empty_across_ike_rekey |
+            tee evidence/auth-key-retirement.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: os-context-${{ matrix.target }}-${{ github.run_attempt }}
+          path: |
+            evidence/os-context.txt
+            evidence/reference-elf.txt
+            evidence/rekey-exhaustion.txt
+            evidence/rekey-exhaustion
+            evidence/rekey-exhaustion.debug
+            evidence/auth-key-retirement.txt
+            evidence/linked/build.txt
+            evidence/linked/host-keymat-check
+            evidence/linked/host-keymat-check.debug
+            evidence/linked/libusg_ipe.so
+            evidence/linked/libusg_ipe.so.debug
+            evidence/hardware-counter.txt
+            evidence/hardware-kat.txt
+            evidence/soft-counter.txt
+            evidence/soft-kat.txt
+            evidence/soft-reference-elf.txt
+            evidence/soft/build.txt
+            evidence/soft/host-keymat-check
+            evidence/soft/host-keymat-check.debug
+            evidence/soft/libusg_ipe.so
+            evidence/soft/libusg_ipe.so.debug
+          if-no-files-found: error
+          retention-days: 14

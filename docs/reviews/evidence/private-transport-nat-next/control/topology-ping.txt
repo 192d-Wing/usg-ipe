@@ -1,0 +1,6 @@
+PING 10.91.61.3 (10.91.61.3) 56(84) bytes of data.
+64 bytes from 10.91.61.3: icmp_seq=1 ttl=63 time=0.107 ms
+
+--- 10.91.61.3 ping statistics ---
+1 packets transmitted, 1 received, 0% packet loss, time 0ms
+rtt min/avg/max/mdev = 0.107/0.107/0.107/0.000 ms

@@ -3,10 +3,125 @@
 use crate::{
     crypto::*,
     schedule::*,
-    wire::{self, Header, Message, Payload, Proposal, Transform},
+    wire::{self, Header, MessageView, Payload, Payloads, Transform},
 };
+use hmac::digest::block_api::secret_bytes;
 use std::net::SocketAddr;
-type Bodies = Vec<(u8, Vec<u8>)>;
+use zeroize::{Zeroize, Zeroizing};
+// The profile emits fewer than 16 payloads in any single exchange.
+#[derive(Default)]
+struct Bodies {
+    bytes: zeroize::Zeroizing<Vec<u8>>,
+    ranges: [(u8, usize, usize); 16],
+    len: usize,
+    used: usize,
+}
+impl Bodies {
+    fn new() -> Self {
+        Self {
+            bytes: zeroize::Zeroizing::new(Vec::with_capacity(wire::MAX_OUTBOUND_PLAIN)),
+            ranges: [(0, 0, 0); 16],
+            len: 0,
+            used: 0,
+        }
+    }
+    fn push(&mut self, kind: u8, parts: &[&[u8]]) -> Result<()> {
+        let range = self.ranges.get_mut(self.len).ok_or(Error)?;
+        let end = parts.iter().try_fold(self.used, |len, part| {
+            len.checked_add(part.len()).ok_or(Error)
+        })?;
+        ensure(end <= self.bytes.capacity() && end <= wire::MAX_OUTBOUND_PLAIN)?;
+        for part in parts {
+            self.bytes.extend_from_slice(part)
+        }
+        *range = (kind, self.used, end);
+        self.len += 1;
+        self.used = end;
+        Ok(())
+    }
+    fn notify(&mut self, code: u16, data: &[u8]) -> Result<()> {
+        self.push(41, &[&[0, 0], &code.to_be_bytes(), data])
+    }
+    fn ke(&mut self, group: Group, data: &[u8]) -> Result<()> {
+        self.push(34, &[&(group as u16).to_be_bytes(), &[0, 0], data])
+    }
+    fn reset(&mut self) {
+        self.bytes.zeroize();
+        self.len = 0;
+        self.used = 0;
+    }
+    fn body(&self, index: usize) -> &[u8] {
+        let (_, start, end) = self.ranges[index];
+        &self.bytes[start..end]
+    }
+    fn views(&self) -> impl Iterator<Item = Payload<'_>> + Clone {
+        self.ranges[..self.len]
+            .iter()
+            .map(|&(kind, start, end)| Payload::new(kind, &self.bytes[start..end]))
+    }
+}
+#[derive(Clone, Copy)]
+struct Bytes<const N: usize> {
+    data: [u8; N],
+    len: usize,
+}
+impl<const N: usize> Default for Bytes<N> {
+    fn default() -> Self {
+        Self {
+            data: [0; N],
+            len: 0,
+        }
+    }
+}
+impl<const N: usize> Bytes<N> {
+    fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let mut value = Self::default();
+        value
+            .data
+            .get_mut(..bytes.len())
+            .ok_or(Error)?
+            .copy_from_slice(bytes);
+        value.len = bytes.len();
+        Ok(value)
+    }
+}
+impl<const N: usize> std::ops::Deref for Bytes<N> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+struct SharedSecrets {
+    values: [Secret; 8],
+    len: usize,
+}
+impl Default for SharedSecrets {
+    fn default() -> Self {
+        Self {
+            values: std::array::from_fn(|_| Secret::empty()),
+            len: 0,
+        }
+    }
+}
+impl SharedSecrets {
+    fn push_with(&mut self, write: impl FnOnce(&mut Secret) -> Result<()>) -> Result<()> {
+        let mut slot = ResetOnDrop::new(self.values.get_mut(self.len).ok_or(Error)?);
+        write(slot.value)?;
+        slot.committed = true;
+        self.len += 1;
+        Ok(())
+    }
+    fn as_slice(&self) -> &[Secret] {
+        &self.values[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for slot in &mut self.values[len..self.len] {
+            *slot = Secret::empty();
+        }
+        self.len = len;
+    }
+}
 fn rand<const N: usize>() -> Result<[u8; N]> {
     let mut v = [0; N];
     getrandom::fill(&mut v).map_err(|_| Error)?;
@@ -15,16 +130,13 @@ fn rand<const N: usize>() -> Result<[u8; N]> {
 fn ensure(b: bool) -> Result<()> {
     b.then_some(()).ok_or(Error)
 }
-fn views(b: &Bodies) -> Vec<Payload<'_>> {
-    b.iter().map(|(k, v)| Payload::new(*k, v)).collect()
-}
-fn one<'a>(p: &'a [Payload], kind: u8) -> Result<&'a [u8]> {
+fn one<'a>(p: Payloads<'a>, kind: u8) -> Result<&'a [u8]> {
     let mut it = p.iter().filter(|x| x.kind == kind);
     let v = it.next().ok_or(Error)?;
     ensure(it.next().is_none())?;
     Ok(v.body)
 }
-fn note<'a>(p: &'a [Payload], code: u16) -> Result<Option<&'a [u8]>> {
+fn note<'a>(p: Payloads<'a>, code: u16) -> Result<Option<&'a [u8]>> {
     let mut out = None;
     for x in p.iter().filter(|x| x.kind == 41) {
         let n = wire::notification(x.body).map_err(|_| Error)?;
@@ -35,13 +147,7 @@ fn note<'a>(p: &'a [Payload], code: u16) -> Result<Option<&'a [u8]>> {
     }
     Ok(out)
 }
-fn notify(code: u16, data: &[u8]) -> (u8, Vec<u8>) {
-    (41, [&[0, 0][..], &code.to_be_bytes(), data].concat())
-}
-fn ke(g: Group, v: Vec<u8>) -> (u8, Vec<u8>) {
-    (34, [&(g as u16).to_be_bytes()[..], &[0, 0], &v].concat())
-}
-fn share<'a>(p: &'a [Payload], g: Group) -> Result<&'a [u8]> {
+fn share<'a>(p: Payloads<'a>, g: Group) -> Result<&'a [u8]> {
     let (id, data) = wire::key_exchange(one(p, 34)?).map_err(|_| Error)?;
     ensure(id == g as u16)?;
     Ok(data)
@@ -51,6 +157,35 @@ pub struct Ppk {
     pub key: Secret,
     pub mandatory: bool,
 }
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum EspIv {
+    #[default]
+    Implicit,
+    Explicit,
+}
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum EspIvPolicy {
+    #[default]
+    ImplicitOnly,
+    PreferImplicit,
+    ExplicitOnly,
+}
+impl EspIvPolicy {
+    fn modes(self) -> &'static [EspIv] {
+        match self {
+            Self::ImplicitOnly => &[EspIv::Implicit],
+            Self::PreferImplicit => &[EspIv::Implicit, EspIv::Explicit],
+            Self::ExplicitOnly => &[EspIv::Explicit],
+        }
+    }
+    fn selected(mode: EspIv) -> Self {
+        match mode {
+            EspIv::Implicit => Self::ImplicitOnly,
+            EspIv::Explicit => Self::ExplicitOnly,
+        }
+    }
+}
+
 pub struct Config {
     pub provider: Box<dyn Provider>,
     pub cipher: Cipher,
@@ -69,21 +204,27 @@ pub struct Config {
     pub half_open_limit: usize,
 }
 impl Config {
-    fn sa(&self, ike: bool, spi: &[u8], ke: bool) -> Result<Vec<u8>> {
-        let mut t = vec![match self.cipher {
+    fn transforms(&self, ike: bool, ke: bool, iv: EspIv) -> ([Transform<'static>; 11], usize) {
+        let cipher = match self.cipher {
             Cipher::Aes256Gcm => Transform {
                 kind: 1,
-                id: if ike { 20 } else { 30 },
+                id: if ike || iv == EspIv::Explicit { 20 } else { 30 },
                 attributes: &[128, 14, 1, 0],
             },
             Cipher::ChaCha20Poly1305 => Transform {
                 kind: 1,
-                id: if ike { 28 } else { 31 },
+                id: if ike || iv == EspIv::Explicit { 28 } else { 31 },
                 attributes: &[],
             },
-        }];
+        };
+        let mut t = [cipher; 11];
+        let mut len = 1;
+        let mut push = |value| {
+            t[len] = value;
+            len += 1;
+        };
         if ike {
-            t.push(Transform {
+            push(Transform {
                 kind: 2,
                 id: match self.prf {
                     Prf::Sha384 => 6,
@@ -94,7 +235,7 @@ impl Config {
         }
         if ke {
             for (j, g) in self.groups.iter().enumerate() {
-                t.push(Transform {
+                push(Transform {
                     kind: if j == 0 { 4 } else { 5 + j as u8 },
                     id: *g as u16,
                     attributes: &[],
@@ -102,53 +243,112 @@ impl Config {
             }
         }
         if !ike {
-            t.push(Transform {
+            push(Transform {
                 kind: 5,
                 id: 1,
                 attributes: &[],
             })
         }
-        Proposal {
-            number: 1,
-            protocol: if ike { 1 } else { 3 },
-            spi,
-            transforms: t,
-        }
-        .encode(false)
-        .map_err(|_| Error)
+        (t, len)
     }
-    fn check_sa(&self, p: &[Payload], ike: bool, n: usize, ke: bool) -> Result<Vec<u8>> {
+    fn push_sa(
+        &self,
+        b: &mut Bodies,
+        ike: bool,
+        spi: &[u8],
+        ke: bool,
+        policy: EspIvPolicy,
+    ) -> Result<()> {
+        let modes = policy.modes();
+        let (mut transforms, mut n) = self.transforms(ike, ke, modes[0]);
+        if !ike && modes.len() == 2 {
+            transforms.copy_within(1..n, 2);
+            transforms[1] = self.transforms(false, false, modes[1]).0[0];
+            n += 1;
+        }
+        let mut bytes = [0; 112];
+        let n = wire::encode_proposal_into(
+            1,
+            if ike { 1 } else { 3 },
+            spi,
+            &transforms[..n],
+            false,
+            &mut bytes,
+        )
+        .map_err(|_| Error)?;
+        b.push(33, &[&bytes[..n]])
+    }
+    fn check_sa<'a>(
+        &self,
+        p: Payloads<'a>,
+        ike: bool,
+        n: usize,
+        ke: bool,
+        policy: EspIvPolicy,
+        response: bool,
+    ) -> Result<(&'a [u8], EspIv)> {
         let b = one(p, 33)?;
-        let proposals = wire::proposals(b).map_err(|_| Error)?;
-        let spi = proposals.first().ok_or(Error)?.spi;
-        ensure(spi.len() == n && proposals.len() == 1)?;
-        let expected = self.sa(ike, spi, ke)?;
-        let target = wire::proposals(&expected).map_err(|_| Error)?;
-        let got = &proposals[0];
-        let want = &target[0];
-        ensure(
-            got.number == 1
-                && got.protocol == want.protocol
-                && got.transforms.len() == want.transforms.len()
-                && want.transforms.iter().all(|t| {
-                    got.transforms.iter().any(|other| {
-                        other.kind == t.kind && other.id == t.id && other.attributes == t.attributes
-                    })
-                }),
-        )?;
+        let mut selected = None;
+        let mut proposals = 0;
+        wire::visit_proposals(b, |number, protocol, data, got| {
+            proposals += 1;
+            if number == 1 && protocol == if ike { 1 } else { 3 } && data.len() == n {
+                selected = self
+                    .select_transforms(&got, ike, ke, policy, response)
+                    .map(|iv| (data, iv));
+            }
+        })
+        .map_err(|_| Error)?;
+        ensure(proposals == 1)?;
+        let (spi, iv) = selected.ok_or(Error)?;
         if n > 0 {
-            ensure(spi.iter().any(|b| *b != 0))?;
-            if n == 4 {
-                ensure(u32::from_be_bytes(spi.try_into().map_err(|_| Error)?) >= 256)?
+            ensure(spi.iter().any(|b| *b != 0))?
+        }
+        if n == 4 {
+            ensure(u32::from_be_bytes(spi.try_into().map_err(|_| Error)?) >= 256)?
+        }
+        Ok((spi, iv))
+    }
+    fn select_transforms(
+        &self,
+        got: &wire::Transforms<'_>,
+        ike: bool,
+        ke: bool,
+        policy: EspIvPolicy,
+        response: bool,
+    ) -> Option<EspIv> {
+        for &iv in policy.modes() {
+            let (expected, count) = self.transforms(ike, ke, iv);
+            if !expected[..count]
+                .iter()
+                .all(|want| got.iter().any(|other| other == *want))
+            {
+                continue;
+            }
+            if got.iter().count() == count {
+                return Some(iv);
+            }
+            // A request can offer both IV modes for this cipher. A response
+            // must select one mode and must not introduce a transform.
+            if !ike && !response && got.iter().count() == count + 1 {
+                let other = if iv == EspIv::Implicit {
+                    EspIv::Explicit
+                } else {
+                    EspIv::Implicit
+                };
+                let alternate = self.transforms(false, false, other).0[0];
+                if got.iter().any(|value| value == alternate) {
+                    return Some(iv);
+                }
             }
         }
-        Ok(spi.to_vec())
+        None
     }
-    fn selectors(&self, b: &mut Bodies) {
-        b.push((44, self.tsi.clone()));
-        b.push((45, self.tsr.clone()))
+    fn selectors(&self, b: &mut Bodies) -> Result<()> {
+        b.push(44, &[&self.tsi])?;
+        b.push(45, &[&self.tsr])
     }
-    fn check_ts(&self, p: &[Payload]) -> Result<()> {
+    fn check_ts(&self, p: Payloads<'_>) -> Result<()> {
         ensure(one(p, 44)? == self.tsi && one(p, 45)? == self.tsr)
     }
 }
@@ -161,6 +361,29 @@ pub enum Command {
     RekeyIke,
     Ping,
     Delete,
+}
+/// Experimental draft-ietf-ipsecme-ikev2-reliable-transport-10 profile.
+/// IANA has not assigned SEPARATE_TRANSPORTS a Notify number. This private-use
+/// value is deliberately never enabled by default.
+pub const PRIVATE_SEPARATE_TRANSPORTS: u16 = 40960;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IkeTransport {
+    Udp,
+    Tcp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeparateStart {
+    UdpDiscovery,
+    TcpFirst,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EspTransport {
+    DirectIp,
+    Udp4500,
+    Tcp,
 }
 pub enum Event<'a> {
     Activated {
@@ -180,12 +403,25 @@ pub enum Event<'a> {
         source: SocketAddr,
         half_open: usize,
     },
+    /// Transport-tagged IKE input required by the separate-transport profile.
+    PacketOn {
+        bytes: &'a [u8],
+        source: SocketAddr,
+        half_open: usize,
+        transport: IkeTransport,
+    },
+    /// Host-observed ESP probe result for TCP-first separate transport.
+    EspReachability {
+        transport: EspTransport,
+        reachable: bool,
+    },
     Timer(u64),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Audit {
     InvalidKem,
     AuthenticationFailed,
+    ChildRejected(u16),
     InstallFailed,
     StateNotFound,
     FragmentExpired,
@@ -196,24 +432,99 @@ pub enum Audit {
 pub enum Action {
     Audit(Audit),
     ActivateChildSa(u32),
-    SetFragmentTimer { token: u64, ms: u64 },
+    SetFragmentTimer {
+        token: u64,
+        ms: u64,
+    },
     ConnectTcp,
+    /// Responder has replied to UDP IKE_SA_INIT and awaits TCP for later IKE.
+    AwaitTcp,
+    /// Direct-IP ESP did not work; verify UDP/4500 before continuing.
+    ProbeEspUdp,
+    /// A failed ESP probe closed the SA. Start a new RFC 9329 combined-TCP SA.
+    RestartCombinedTcp,
     FloatTo4500,
     SendPackets(Vec<Vec<u8>>),
-    SetTimer { token: u64, ms: u64 },
+    SetTimer {
+        token: u64,
+        ms: u64,
+    },
     InstallChildSa(Child),
     DeleteChildSa(u32),
     Closed,
 }
+/// Heap-backed KEYMAT for an owned Child SA. Moving the owner transfers
+/// allocation metadata, and dropping it wipes the key bytes.
+pub struct ChildKeymat(Secret);
+
+impl ChildKeymat {
+    /// Import both 36-byte directional keys and salts into wiping storage.
+    pub fn new(bytes: &[u8]) -> Result<Self> {
+        ensure(bytes.len() == 72)?;
+        Ok(Self(Secret::new(bytes)))
+    }
+
+    pub fn expose(&self) -> &[u8] {
+        self.0.expose()
+    }
+
+    pub(crate) fn as_secret(&self) -> &Secret {
+        &self.0
+    }
+}
+
 pub struct Child {
     pub inbound: u32,
     pub outbound: u32,
     pub initiator: bool,
     pub cipher: Cipher,
-    pub keymat: Secret,
+    pub iv: EspIv,
+    pub keymat: ChildKeymat,
     pub tsi: Vec<u8>,
     pub tsr: Vec<u8>,
 }
+/// Callback-scoped selectors and key material for a Child SA installation.
+pub struct ChildInstall<'a> {
+    pub inbound: u32,
+    pub outbound: u32,
+    pub initiator: bool,
+    pub cipher: Cipher,
+    pub iv: EspIv,
+    pub keymat: &'a Secret,
+    pub tsi: &'a [u8],
+    pub tsr: &'a [u8],
+}
+impl ChildInstall<'_> {
+    fn into_owned(self) -> Result<Child> {
+        Ok(Child {
+            inbound: self.inbound,
+            outbound: self.outbound,
+            initiator: self.initiator,
+            cipher: self.cipher,
+            iv: self.iv,
+            keymat: ChildKeymat::new(self.keymat.expose())?,
+            tsi: self.tsi.to_vec(),
+            tsr: self.tsr.to_vec(),
+        })
+    }
+}
+#[derive(Clone, Copy)]
+struct InstalledChild {
+    local: u32,
+    remote: u32,
+    iv: EspIv,
+}
+impl InstalledChild {
+    fn spis(self) -> (u32, u32) {
+        (self.local, self.remote)
+    }
+}
+struct StagedChild {
+    inbound: u32,
+    outbound: u32,
+    iv: EspIv,
+}
+pub const DEFAULT_CHILD_CAPACITY: usize = 32;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Stage {
     Idle,
@@ -223,10 +534,12 @@ enum Stage {
     Ready,
     Create,
     Follow(usize),
+    RekeyAbandoned,
     Info(bool),
     Installing {
         local: u32,
         remote: u32,
+        iv: EspIv,
         old: Option<(u32, u32)>,
         exchange: u8,
     },
@@ -247,25 +560,101 @@ enum Stage {
 #[derive(Default)]
 struct Pending {
     ike: bool,
+    iv: EspIv,
     replace: Option<(u32, u32)>,
-    local: Vec<u8>,
-    remote: Vec<u8>,
-    ni: Vec<u8>,
-    nr: Vec<u8>,
-    link: Vec<u8>,
-    secrets: Vec<Secret>,
+    local: Bytes<8>,
+    remote: Bytes<8>,
+    ni: Bytes<256>,
+    nr: Bytes<256>,
+    link: [u8; 16],
+    secrets: SharedSecrets,
 }
 #[derive(Default)]
 struct Session {
     i: u64,
     r: u64,
-    ni: Vec<u8>,
-    nr: Vec<u8>,
+    ni: Bytes<256>,
+    nr: Bytes<256>,
     keys: Option<Keys>,
     iv: u64,
-    init_i: Vec<u8>,
-    init_r: Vec<u8>,
-    transcript: IntAuth,
+}
+struct Successor {
+    i: u64,
+    r: u64,
+    keys: Keys,
+}
+struct RekeyTransition<'a> {
+    peer: &'a mut PeerState,
+    committed: bool,
+}
+impl Drop for RekeyTransition<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.peer.successor = None;
+        }
+    }
+}
+struct NegotiationRollback<'a> {
+    peer: &'a mut PeerState,
+    committed: bool,
+}
+impl Drop for NegotiationRollback<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            // The attempted negotiation is terminal. Neither a reply to the
+            // failed round nor an earlier flight is valid after key erasure.
+            self.peer.clear_session();
+            self.peer.flight.clear();
+            self.peer.staging.clear();
+            self.peer.last.clear();
+            self.peer.id = u32::MAX;
+            self.peer.token += 1;
+        }
+    }
+}
+struct InitiatorRekeyRollback<'a> {
+    peer: &'a mut PeerState,
+    resume: Option<(u32, Stage)>,
+    committed: bool,
+}
+impl Drop for InitiatorRekeyRollback<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.peer.private = None;
+            self.peer.pending = Pending::default();
+            if let Some((id, stage)) = self.resume {
+                self.peer.flight.clear();
+                self.peer.staging.clear();
+                self.peer.token += 1;
+                self.peer.id = id;
+                self.peer.stage = stage;
+            }
+        }
+    }
+}
+struct ResponderRekeyReply<'a> {
+    peer: &'a mut PeerState,
+    state: RekeyReplyState,
+}
+enum RekeyReplyState {
+    Sealing(usize),
+    Completing,
+    Committed,
+}
+impl Drop for ResponderRekeyReply<'_> {
+    fn drop(&mut self) {
+        match self.state {
+            RekeyReplyState::Sealing(previous_len) => {
+                self.peer.pending.secrets.truncate(previous_len);
+            }
+            RekeyReplyState::Completing => {
+                self.peer.staging.clear();
+                self.peer.token += 1;
+                self.peer.stage = Stage::Ready;
+            }
+            RekeyReplyState::Committed => (),
+        }
+    }
 }
 impl Session {
     fn schedule<'a>(&'a self, c: &'a Config) -> Schedule<'a> {
@@ -282,14 +671,15 @@ impl Session {
         self.keys.as_ref().ok_or(Error)
     }
 }
-const MAX_PARTS: usize = 128;
+const MAX_PARTS: usize = wire::MAX_FRAGMENTS;
 const MAX_PLAIN: usize = 65531;
+const MAX_SIGNED_OCTETS: usize = 65535 + 256 + 3 * 64 + 4;
 struct Fragments {
     header: Option<Header>,
     count: usize,
     parts: [Option<(usize, usize)>; MAX_PARTS],
     storage: zeroize::Zeroizing<Vec<u8>>,
-    assembled: Vec<u8>,
+    assembled: zeroize::Zeroizing<Vec<u8>>,
     inner: u8,
     first: Vec<u8>,
 }
@@ -300,13 +690,12 @@ impl Fragments {
             count: 0,
             parts: [None; MAX_PARTS],
             storage: zeroize::Zeroizing::new(Vec::with_capacity(MAX_PLAIN)),
-            assembled: Vec::with_capacity(MAX_PLAIN),
+            assembled: zeroize::Zeroizing::new(Vec::with_capacity(MAX_PLAIN)),
             inner: 0,
             first: Vec::with_capacity(65535),
         }
     }
     fn reset(&mut self) {
-        use zeroize::Zeroize;
         self.storage.zeroize();
         self.parts.fill(None);
         self.count = 0;
@@ -344,11 +733,281 @@ impl Fragments {
         Some((aad, data, inner))
     }
 }
-type Opened = ([u8; 32], Vec<u8>, u8);
-pub struct Peer {
+type Opened = ([u8; 32], Zeroizing<Vec<u8>>, u8);
+/// One message's packets, borrowing the peer's preallocated flight cache.
+#[derive(Clone, Copy)]
+pub struct PacketBatch<'a> {
+    bytes: &'a [u8],
+    ends: &'a [usize],
+}
+impl<'a> PacketBatch<'a> {
+    pub fn get(self, index: usize) -> Option<&'a [u8]> {
+        let end = *self.ends.get(index)?;
+        let start = index.checked_sub(1).map_or(0, |n| self.ends[n]);
+        self.bytes.get(start..end)
+    }
+    pub fn iter(self) -> impl ExactSizeIterator<Item = &'a [u8]> {
+        (0..self.ends.len()).map(move |index| {
+            let start = index.checked_sub(1).map_or(0, |n| self.ends[n]);
+            &self.bytes[start..self.ends[index]]
+        })
+    }
+}
+pub enum Delivery<'a> {
+    Send(PacketBatch<'a>),
+    Control(Action),
+    Install(ChildInstall<'a>),
+}
+enum Queued {
+    Cached,
+    Transient,
+    DeleteChildren,
+    Install(StagedChild),
+    Control(Action),
+}
+#[derive(Default)]
+struct Actions(Vec<Queued>, Secret);
+impl Actions {
+    fn push(&mut self, action: Action) {
+        self.0.push(Queued::Control(action))
+    }
+    fn cached(&mut self) {
+        self.0.push(Queued::Cached)
+    }
+    fn unsend(&mut self) {
+        self.0.retain(|action| !matches!(action, Queued::Cached))
+    }
+}
+// Dispatch borrows the whole peer. Return its preallocated queue on every exit,
+// including a panic from the provider or the host delivery callback.
+struct DeliveryQueue<'a> {
+    peer: &'a mut PeerState,
+    out: Actions,
+}
+
+impl<'a> DeliveryQueue<'a> {
+    fn take(peer: &'a mut PeerState) -> Self {
+        let out = std::mem::take(&mut peer.actions);
+        Self { peer, out }
+    }
+}
+
+impl Drop for DeliveryQueue<'_> {
+    fn drop(&mut self) {
+        self.out.0.clear();
+        self.out.1.zeroize();
+        std::mem::swap(&mut self.peer.actions, &mut self.out);
+    }
+}
+
+struct Flight {
+    bytes: Vec<u8>,
+    ends: [usize; MAX_PARTS],
+    count: usize,
+}
+impl Flight {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(65535 + MAX_PARTS * 61),
+            ends: [0; MAX_PARTS],
+            count: 0,
+        }
+    }
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.count = 0
+    }
+    fn view(&self) -> PacketBatch<'_> {
+        PacketBatch {
+            bytes: &self.bytes,
+            ends: &self.ends[..self.count],
+        }
+    }
+    fn append(&mut self, len: usize) -> Result<&mut [u8]> {
+        ensure(self.count < MAX_PARTS && len <= self.bytes.capacity() - self.bytes.len())?;
+        let start = self.bytes.len();
+        self.bytes.resize(start + len, 0);
+        self.ends[self.count] = self.bytes.len();
+        self.count += 1;
+        Ok(&mut self.bytes[start..])
+    }
+    fn encode<'a>(
+        &mut self,
+        header: Header,
+        payloads: impl Iterator<Item = Payload<'a>> + Clone,
+    ) -> Result<()> {
+        let len = 28 + wire::chain_len(payloads.clone()).map_err(|_| Error)?;
+        ensure(len <= 65535)?;
+        self.clear();
+        wire::encode_into(header, payloads, self.append(len)?).map_err(|_| Error)?;
+        Ok(())
+    }
+}
+struct PacketKeys<'a> {
+    key: &'a [u8],
+    salt: &'a [u8],
+}
+impl<'a> PacketKeys<'a> {
+    fn new(keys: &'a Keys, initiator: bool) -> Result<Self> {
+        let material = if initiator { &keys.ei } else { &keys.er };
+        ensure(material.expose().len() == 36)?;
+        let (key, salt) = material.expose().split_at(32);
+        Ok(Self { key, salt })
+    }
+    #[inline(never)]
+    fn crypt(
+        &self,
+        p: &dyn Provider,
+        cipher: Cipher,
+        encrypt: bool,
+        aad: &[u8],
+        iv: &[u8],
+        body: &mut [u8],
+    ) -> Result<()> {
+        // The provider can exit before its own cleanup boundary. Clear volatile
+        // registers after the nonce owner is wiped on return and unwind.
+        let _registers = aes_gcm::aes::ExitRegisters::new();
+        let mut nonce = Zeroizing::new([0; 12]);
+        secret_bytes::copy(&mut nonce[..4], self.salt);
+        nonce[4..].copy_from_slice(iv);
+        p.aead_with_key_bytes(cipher, encrypt, self.key, &nonce, aad, body)
+    }
+}
+fn seal_part(
+    packet: &mut [u8],
+    part: &wire::EncryptedPart<'_>,
+    header: Header,
+    iv: [u8; 8],
+    keys: PacketKeys<'_>,
+    cfg: &Config,
+) -> Result<[u8; 32]> {
+    struct StagedPacket<'a> {
+        bytes: &'a mut [u8],
+        sealed: bool,
+    }
+    impl Drop for StagedPacket<'_> {
+        fn drop(&mut self) {
+            if !self.sealed {
+                self.bytes.zeroize();
+            }
+        }
+    }
+    let mut staged = StagedPacket {
+        bytes: packet,
+        sealed: false,
+    };
+    let (aad, body) = part
+        .encode_into(header, &iv, staged.bytes)
+        .map_err(|_| Error)?;
+    keys.crypt(cfg.provider.as_ref(), cfg.cipher, true, aad, &iv, body)?;
+    let aad = aad[..32].try_into().map_err(|_| Error)?;
+    staged.sealed = true;
+    Ok(aad)
+}
+/// An IKE peer whose live protocol state stays at its original address.
+pub struct Peer(Box<PeerState>);
+
+impl Peer {
+    /// Create a peer using the same configuration allocation as the caller.
+    /// Box the configuration before populating any inline credentials.
+    pub fn new(c: Box<Config>, initiator: bool) -> Result<Self> {
+        Self::with_child_capacity(c, initiator, DEFAULT_CHILD_CAPACITY)
+    }
+    /// Reserve the Child table and lifetime queue. Rekey needs a spare slot
+    /// while the old and replacement Child SAs overlap. As with [`Self::new`],
+    /// populate inline credentials only after boxing the configuration.
+    pub fn with_child_capacity(
+        c: Box<Config>,
+        initiator: bool,
+        child_limit: usize,
+    ) -> Result<Self> {
+        PeerState::with_child_capacity(c, initiator, child_limit).map(Self)
+    }
+
+    /// Select the local ESP IV policy before starting IKE.
+    pub fn set_esp_iv_policy(&mut self, policy: EspIvPolicy) -> Result<()> {
+        ensure(self.0.stage == Stage::Idle)?;
+        self.0.esp_iv_policy = policy;
+        Ok(())
+    }
+    pub fn endpoints(&mut self, local: SocketAddr, remote: SocketAddr) {
+        self.0.endpoints = Some((local, remote))
+    }
+    pub fn datagram_limit(&mut self, limit: usize) -> Result<()> {
+        ensure((576..=65507).contains(&limit))?;
+        self.0.mtu = limit;
+        Ok(())
+    }
+    pub fn use_tcp(&mut self) {
+        self.0.tcp = true
+    }
+    /// Enable draft-10 negotiation under a private-use Notify number.
+    /// The host must tag every inbound IKE packet with its actual transport.
+    pub fn separate_transports(&mut self, start: SeparateStart) -> Result<()> {
+        ensure(self.0.stage == Stage::Idle)?;
+        self.0.separate_start = Some(start);
+        self.0.tcp = start == SeparateStart::TcpFirst;
+        Ok(())
+    }
+    /// Candidate ESP path from negotiation and NAT detection. A TCP-first
+    /// initiator must verify reachability before using it as a stable path.
+    pub fn preferred_esp_transport(&self) -> EspTransport {
+        if let Some(selected) = self.0.esp_selected {
+            return selected;
+        }
+        if self.0.separate_negotiated {
+            if self.0.nat_detected {
+                EspTransport::Udp4500
+            } else {
+                EspTransport::DirectIp
+            }
+        } else if self.0.tcp {
+            EspTransport::Tcp
+        } else if self.0.nat_detected {
+            EspTransport::Udp4500
+        } else {
+            EspTransport::DirectIp
+        }
+    }
+    /// Whether NAT detection found this endpoint behind a NAT.
+    pub fn local_nat_detected(&self) -> bool {
+        self.0.local_nat
+    }
+    pub fn established(&self) -> bool {
+        self.0.established()
+    }
+    pub fn spis(&self) -> (u64, u64) {
+        (self.0.sa.i, self.0.sa.r)
+    }
+
+    pub fn handle(&mut self, event: Event<'_>) -> Result<Vec<Action>> {
+        self.0.handle(event)
+    }
+
+    /// Deliver actions in order after a successful transition. Packet views,
+    /// selectors and key material are valid only during the callback.
+    /// Feed acknowledgements in a later call. If a teardown callback unwinds,
+    /// retry with `Event::Control(Command::Delete)` before any other event.
+    /// An interrupted deletion can be delivered again and must be idempotent.
+    pub fn handle_with(
+        &mut self,
+        event: Event<'_>,
+        mut emit: impl FnMut(Delivery<'_>),
+    ) -> Result<()> {
+        self.0.deliver(event, |action, _| {
+            emit(action);
+            Ok(())
+        })
+    }
+}
+
+struct PeerState {
+    esp_iv_policy: EspIvPolicy,
+    close_pending: bool,
     missing: u8,
-    successor: Option<Session>,
-    soft: std::collections::BTreeSet<u32>,
+    successor: Option<Successor>,
+    soft: Vec<u32>,
+    child_limit: usize,
     fragment_token: u64,
     // Responder keeps the previous outbound path active until protected Delete.
     replacement: Option<((u32, u32), (u32, u32))>,
@@ -358,28 +1017,53 @@ pub struct Peer {
     negotiated_frag: bool,
     endpoints: Option<(SocketAddr, SocketAddr)>,
     tcp: bool,
+    separate_start: Option<SeparateStart>,
+    separate_negotiated: bool,
+    nat_detected: bool,
+    local_nat: bool,
+    esp_selected: Option<EspTransport>,
+    direct_probe_failed: bool,
+    fallback_after_delete: bool,
+    restart_after_close: bool,
 
-    c: Config,
+    c: Box<Config>,
     initiator: bool,
     stage: Stage,
     sa: Session,
+    transcript: IntAuth,
     private: Option<Secret>,
     pending: Pending,
     id: u32,
-    flight: Vec<Vec<u8>>,
+    flight: Flight,
+    staging: Flight,
+    actions: Actions,
+    bodies: Bodies,
+    signed: zeroize::Zeroizing<Vec<u8>>,
+    decrypted: zeroize::Zeroizing<Vec<u8>>,
     last: Vec<u8>,
     attempt: u8,
     token: u64,
-    request_aad: Vec<u8>,
-    request_plain: Vec<u8>,
-    children: Vec<(u32, u32)>,
+    request_aad: [u8; 32],
+    request_plain: zeroize::Zeroizing<Vec<u8>>,
+    children: Vec<InstalledChild>,
     negotiated_ppk: bool,
     unmixed: Option<Keys>,
-    cookie: Vec<u8>,
-    first_ke: Vec<u8>,
+    cookie: Bytes<64>,
+    first_ke: Bytes<MAX_KE_BYTES>,
+    init_i: Vec<u8>,
+    init_r: Vec<u8>,
 }
-impl Peer {
-    pub fn new(c: Config, initiator: bool) -> Result<Self> {
+impl PeerState {
+    fn with_child_capacity(
+        c: Box<Config>,
+        initiator: bool,
+        child_limit: usize,
+    ) -> Result<Box<Self>> {
+        ensure(child_limit > 0)?;
+        let mut children = Vec::new();
+        let mut soft = Vec::new();
+        children.try_reserve_exact(child_limit).map_err(|_| Error)?;
+        soft.try_reserve_exact(child_limit).map_err(|_| Error)?;
         ensure(
             !c.groups.is_empty()
                 && c.groups.len() <= 8
@@ -396,53 +1080,58 @@ impl Peer {
         if let Some(p) = &c.ppk {
             ensure(!p.id.is_empty() && p.id.len() <= 64 && p.key.expose().len() >= 32)?
         }
-        Ok(Self {
+        Ok(Box::new(Self {
             missing: 0,
+            close_pending: false,
             successor: None,
-            soft: Default::default(),
+            soft,
+            child_limit,
+            esp_iv_policy: EspIvPolicy::default(),
             fragment_token: 0,
             replacement: None,
             c,
             initiator,
             stage: Stage::Idle,
             sa: Session::default(),
+            transcript: IntAuth::default(),
             private: None,
             pending: Pending::default(),
             id: 0,
-            flight: vec![],
+            flight: Flight::new(),
+            staging: Flight::new(),
+            actions: Actions(Vec::with_capacity(16), Secret::empty()),
+            bodies: Bodies::new(),
+            signed: zeroize::Zeroizing::new(vec![0; MAX_SIGNED_OCTETS]),
+            decrypted: zeroize::Zeroizing::new(Vec::with_capacity(65535)),
             last: Vec::with_capacity(if initiator { 0 } else { 65535 }),
             attempt: 0,
             token: 0,
-            request_aad: vec![],
-            request_plain: vec![],
-            children: vec![],
+            request_aad: [0; 32],
+            request_plain: zeroize::Zeroizing::new(Vec::with_capacity(MAX_PLAIN)),
+            children,
             negotiated_ppk: false,
             unmixed: None,
-            cookie: vec![],
-            first_ke: vec![],
+            cookie: Bytes::default(),
+            first_ke: Bytes::default(),
+            init_i: Vec::with_capacity(65535),
+            init_r: Vec::with_capacity(65535),
             fragments: Fragments::new(),
             mtu: 1200,
             negotiated_frag: false,
             endpoints: None,
             tcp: false,
-        })
+            separate_start: None,
+            separate_negotiated: false,
+            nat_detected: false,
+            local_nat: false,
+            esp_selected: None,
+            direct_probe_failed: false,
+            fallback_after_delete: false,
+            restart_after_close: false,
+        }))
     }
-    pub fn endpoints(&mut self, local: SocketAddr, remote: SocketAddr) {
-        self.endpoints = Some((local, remote))
-    }
-    pub fn datagram_limit(&mut self, limit: usize) -> Result<()> {
-        ensure((576..=65507).contains(&limit))?;
-        self.mtu = limit;
-        Ok(())
-    }
-    pub fn use_tcp(&mut self) {
-        self.tcp = true
-    }
-    pub fn established(&self) -> bool {
+    fn established(&self) -> bool {
         self.stage == Stage::Ready
-    }
-    pub fn spis(&self) -> (u64, u64) {
-        (self.sa.i, self.sa.r)
     }
     fn header(&self, exchange: u8) -> Header {
         Header {
@@ -460,17 +1149,23 @@ impl Peer {
             ms,
         }
     }
-    fn send(&mut self, packets: Vec<Vec<u8>>, out: &mut Vec<Action>) {
-        self.attempt = 0;
-        self.flight = packets.clone();
-        out.push(Action::SendPackets(packets));
+    fn send_staged(&mut self, out: &mut Actions) {
+        self.cache_staged();
+        out.cached();
         if self.initiator {
-            out.push(self.timer(500))
+            out.push(self.timer(500));
         }
     }
-    fn close(&mut self, out: &mut Vec<Action>) {
+    fn cache_staged(&mut self) {
+        self.attempt = 0;
+        std::mem::swap(&mut self.flight, &mut self.staging);
+    }
+    fn clear_session(&mut self) {
         self.sa = Session::default();
+        self.transcript.clear();
         self.fragments.reset();
+        self.request_plain.zeroize();
+        self.request_aad.zeroize();
         self.pending = Pending::default();
         self.unmixed = None;
         self.private = None;
@@ -478,19 +1173,115 @@ impl Peer {
         self.successor = None;
         self.soft.clear();
         self.replacement = None;
-        for (spi, _) in self.children.drain(..) {
-            out.push(Action::DeleteChildSa(spi))
-        }
-        out.push(Action::Closed);
+        self.separate_negotiated = false;
+        self.nat_detected = false;
+        self.local_nat = false;
+        self.esp_selected = None;
+        self.direct_probe_failed = false;
+        self.fallback_after_delete = false;
     }
-    pub fn handle(&mut self, e: Event) -> Result<Vec<Action>> {
-        let mut out = vec![];
+
+    fn close(&mut self, out: &mut Actions) {
+        let restart_combined_tcp = self.fallback_after_delete || self.restart_after_close;
+        self.clear_session();
+        self.restart_after_close = restart_combined_tcp;
+        self.close_pending = true;
+        // Pop acknowledged deletes from the end while preserving delivery order.
+        self.children.reverse();
+        out.0.push(Queued::DeleteChildren);
+        out.push(Action::Closed);
+        if restart_combined_tcp {
+            out.push(Action::RestartCombinedTcp);
+        }
+    }
+
+    fn close_exhausted(&mut self, out: &mut Actions) {
+        self.flight.clear();
+        self.staging.clear();
+        self.last.clear();
+        self.close(out);
+    }
+    fn handle(&mut self, event: Event<'_>) -> Result<Vec<Action>> {
+        let mut actions = Vec::new();
+        self.deliver(event, |action, count| {
+            if actions.is_empty() {
+                actions.reserve(count);
+            }
+            match action {
+                Delivery::Control(action) => actions.push(action),
+                Delivery::Install(child) => {
+                    actions.push(Action::InstallChildSa(child.into_owned()?))
+                }
+                Delivery::Send(packets) => {
+                    actions.push(Action::SendPackets(
+                        packets.iter().map(<[u8]>::to_vec).collect(),
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        Ok(actions)
+    }
+
+    fn deliver(
+        &mut self,
+        event: Event<'_>,
+        mut emit: impl FnMut(Delivery<'_>, usize) -> Result<()>,
+    ) -> Result<()> {
+        let DeliveryQueue { peer, out } = &mut DeliveryQueue::take(self);
+        let result = peer.dispatch(event, out).and_then(|()| {
+            let count = out.0.len() + peer.children.len();
+            for action in out.0.drain(..) {
+                let delivery = match action {
+                    Queued::Control(action) => Delivery::Control(action),
+                    Queued::Cached => Delivery::Send(peer.flight.view()),
+                    Queued::Transient => Delivery::Send(peer.staging.view()),
+                    Queued::Install(child) => Delivery::Install(ChildInstall {
+                        inbound: child.inbound,
+                        outbound: child.outbound,
+                        initiator: peer.initiator,
+                        cipher: peer.c.cipher,
+                        iv: child.iv,
+                        keymat: &out.1,
+                        tsi: &peer.c.tsi,
+                        tsr: &peer.c.tsr,
+                    }),
+                    Queued::DeleteChildren => {
+                        while let Some(child) = peer.children.last() {
+                            // Retain the SPI until the host callback returns.
+                            emit(Delivery::Control(Action::DeleteChildSa(child.local)), count)?;
+                            peer.children.pop();
+                        }
+                        continue;
+                    }
+                };
+                emit(delivery, count)?;
+            }
+            Ok(())
+        });
+        if result.is_ok() {
+            peer.close_pending = false;
+            peer.restart_after_close = false;
+        }
+        result
+    }
+
+    fn dispatch(&mut self, e: Event<'_>, out: &mut Actions) -> Result<()> {
+        if self.close_pending {
+            ensure(matches!(e, Event::Control(Command::Delete)))?;
+            out.0.push(Queued::DeleteChildren);
+            out.push(Action::Closed);
+            if self.restart_after_close {
+                out.push(Action::RestartCombinedTcp);
+            }
+            return Ok(());
+        }
         match e {
-            Event::Activated { spi, success } => self.activated(spi, success, &mut out)?,
-            Event::Installed { spi, success } => self.installed(spi, success, &mut out)?,
-            Event::Control(cmd) => self.control(cmd, &mut out)?,
-            Event::Lifetime(expiry) => self.lifetime(expiry, &mut out),
-            Event::Timer(t) if t == self.token => self.timeout(&mut out),
+            Event::Activated { spi, success } => self.activated(spi, success, out)?,
+            Event::Installed { spi, success } => self.installed(spi, success, out)?,
+            Event::Control(cmd) => self.control(cmd, out)?,
+            Event::Lifetime(expiry) => self.lifetime(expiry, out),
+            Event::Timer(t) if t == self.token => self.timeout(out),
             Event::FragmentTimeout(t)
                 if t == self.fragment_token && self.fragments.header.is_some() =>
             {
@@ -502,41 +1293,75 @@ impl Peer {
                 bytes,
                 source,
                 half_open,
-            } => self.packet(bytes, source, half_open, &mut out)?,
+            } => {
+                ensure(self.separate_start.is_none())?;
+                self.packet(bytes, source, half_open, out)?
+            }
+            Event::PacketOn {
+                bytes,
+                source,
+                half_open,
+                transport,
+            } => {
+                if self.separate_start.is_some() {
+                    if self.stage == Stage::Idle && !self.initiator {
+                        self.tcp = transport == IkeTransport::Tcp;
+                    } else {
+                        let duplicate_init = self.separate_negotiated
+                            && !self.initiator
+                            && transport == IkeTransport::Udp
+                            && bytes.get(18) == Some(&34)
+                            && matches_tag(&self.last, bytes);
+                        ensure(self.tcp == (transport == IkeTransport::Tcp) || duplicate_init)?;
+                    }
+                } else if self.tcp {
+                    ensure(transport == IkeTransport::Tcp)?;
+                }
+                self.packet(bytes, source, half_open, out)?
+            }
+            Event::EspReachability {
+                transport,
+                reachable,
+            } => self.esp_reachability(transport, reachable, out)?,
         }
         if self.initiator
             && self.established()
-            && let Some(spi) = self.soft.pop_first()
+            && self.children.len() < self.child_limit
+            && !self.soft.is_empty()
         {
-            self.control(Command::RekeySpi(spi), &mut out)?
+            let spi = self.soft.remove(0);
+            self.control(Command::RekeySpi(spi), out)?
         }
-        Ok(out)
+        Ok(())
     }
-    fn lifetime(&mut self, e: crate::esp_dataplane::Expiry, out: &mut Vec<Action>) {
+    fn lifetime(&mut self, e: crate::esp_dataplane::Expiry, out: &mut Actions) {
         use crate::esp_dataplane::Expiry;
         match e {
             Expiry::Soft(spi)
                 if self.initiator
-                    && self.children.iter().any(|x| x.0 == spi)
+                    && self.children.iter().any(|x| x.local == spi)
                     && self.pending.replace.map(|p| p.0) != Some(spi)
-                    && self.soft.insert(spi) =>
+                    && !self.soft.contains(&spi) =>
             {
+                let index = self.soft.partition_point(|queued| *queued < spi);
+                self.soft.insert(index, spi);
                 out.push(Action::Audit(Audit::SoftQueued))
             }
             Expiry::Soft(_) => (),
             Expiry::Hard(spi) => self.remove_child(spi, out),
         }
     }
-    fn remove_child(&mut self, spi: u32, out: &mut Vec<Action>) {
-        self.soft.remove(&spi);
-        self.children.retain(|x| x.0 != spi);
+    fn remove_child(&mut self, spi: u32, out: &mut Actions) {
+        self.soft.retain(|queued| *queued != spi);
+        self.children.retain(|x| x.local != spi);
         out.push(Action::DeleteChildSa(spi))
     }
-    fn timeout(&mut self, out: &mut Vec<Action>) {
+    fn timeout(&mut self, out: &mut Actions) {
         match self.stage {
             Stage::Ready
             | Stage::Idle
             | Stage::Closed
+            | Stage::RekeyAbandoned
             | Stage::Installing { .. }
             | Stage::Activating { .. } => (),
             Stage::Follow(_) if !self.initiator => {
@@ -550,7 +1375,7 @@ impl Peer {
                 if self.attempt == 3 && !self.tcp {
                     out.push(Action::ConnectTcp)
                 }
-                out.push(Action::SendPackets(self.flight.clone()));
+                out.cached();
                 out.push(self.timer(500 << self.attempt))
             }
         }
@@ -560,16 +1385,17 @@ impl Peer {
         bytes: &[u8],
         source: SocketAddr,
         half: usize,
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
         if matches!(
             self.stage,
-            Stage::Installing { .. } | Stage::Activating { .. }
-        ) {
+            Stage::Installing { .. } | Stage::Activating { .. } | Stage::RekeyAbandoned
+        ) || (self.stage == Stage::Closed && self.id == u32::MAX)
+        {
             return Ok(());
         }
         if !self.initiator && matches_tag(&self.last, bytes) {
-            out.push(Action::SendPackets(self.flight.clone()));
+            out.cached();
             return Ok(());
         }
         let Some(m) = self.decode_packet(bytes, out)? else {
@@ -583,7 +1409,7 @@ impl Peer {
         } else {
             ensure(h.initiator == self.sa.i && h.responder == self.sa.r)?;
             let empty = self.fragments.header.is_none();
-            let Some((aad, plain, inner)) = self.open(&m, bytes)? else {
+            let Some((aad, mut plain, inner)) = self.open(&m, bytes)? else {
                 if empty {
                     self.fragment_token += 1;
                     out.push(Action::SetFragmentTimer {
@@ -594,14 +1420,18 @@ impl Peer {
                 return Ok(());
             };
             let result = self.protected(h.exchange, inner, &aad, &plain, out);
+            plain.zeroize();
             if bytes[16] == 53 {
-                use zeroize::Zeroize;
                 self.fragments.assembled = plain;
-                self.fragments.assembled.zeroize();
+            } else {
+                self.decrypted = plain;
             }
             result?;
         }
-        if !self.initiator && self.stage != Stage::Idle {
+        if !self.initiator
+            && self.stage != Stage::Idle
+            && !(self.stage == Stage::Closed && self.id == u32::MAX)
+        {
             if bytes[16] == 53 {
                 std::mem::swap(&mut self.last, &mut self.fragments.first)
             } else {
@@ -614,9 +1444,9 @@ impl Peer {
     fn decode_packet<'a>(
         &mut self,
         bytes: &'a [u8],
-        out: &mut Vec<Action>,
-    ) -> Result<Option<Message<'a>>> {
-        let m = match Message::parse(bytes) {
+        out: &mut Actions,
+    ) -> Result<Option<MessageView<'a>>> {
+        let m = match MessageView::parse(bytes) {
             Ok(m) => m,
             Err(wire::NotifyError::InvalidKePayload)
                 if self.stage == Stage::Init
@@ -641,9 +1471,15 @@ impl Peer {
         inner: u8,
         aad: &[u8],
         plain: &[u8],
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
-        let decoded = wire::parse_chain(inner, plain, true);
+        // A retirement response can finish switching to a new IKE SA, which
+        // has its own counter. Other exchanges need room to advance this SA.
+        if self.id == u32::MAX && !(self.stage == Stage::RetireIke && x == 37) {
+            self.close_exhausted(out);
+            return Ok(());
+        }
+        let decoded = Payloads::parse(inner, plain, true);
         let expected = match (self.stage, x) {
             (Stage::Intermediate(n), 43) | (Stage::Follow(n), 44) => Some(self.c.groups[n]),
             (Stage::Create, 36) => Some(self.c.groups[0]),
@@ -653,7 +1489,7 @@ impl Peer {
             && let Some(g @ (Group::Kem768 | Group::Kem1024)) = expected
         {
             let invalid = match &decoded {
-                Ok(p) if p.iter().any(|q| q.kind == 34) => share(p, g)
+                Ok(p) if p.iter().any(|q| q.kind == 34) => share(*p, g)
                     .and_then(|v| wire::check_kem(g as u16, true, v).map_err(|_| Error))
                     .is_err(),
                 Err(wire::NotifyError::InvalidKePayload) => true,
@@ -664,16 +1500,16 @@ impl Peer {
             }
         }
         match decoded {
-            Ok(p) => self.process(x, &p, aad, plain, out),
+            Ok(p) => self.process(x, p, aad, plain, out),
             Err(code) if !self.initiator && code != wire::NotifyError::UnsupportedCritical => {
-                self.seal(x, vec![notify(code as u16, &[])], out)?;
+                self.seal_notify(x, code as u16, out)?;
                 self.close(out);
                 Ok(())
             }
             Err(_) => Err(Error),
         }
     }
-    fn kem_failure(&mut self, x: u8, out: &mut Vec<Action>) -> Result<()> {
+    fn kem_failure(&mut self, x: u8, out: &mut Actions) -> Result<()> {
         out.push(Action::Audit(Audit::InvalidKem));
         self.private = None;
         self.pending = Pending::default();
@@ -685,150 +1521,245 @@ impl Peer {
             Ok(())
         }
     }
-    fn control(&mut self, cmd: Command, out: &mut Vec<Action>) -> Result<()> {
+    fn control(&mut self, cmd: Command, out: &mut Actions) -> Result<()> {
         ensure(self.initiator)?;
+        if self.stage == Stage::RekeyAbandoned && matches!(cmd, Command::Delete) {
+            // A wire DELETE could be mistaken for retirement of a successor.
+            self.close(out);
+            return Ok(());
+        }
         if matches!(cmd, Command::Start) {
             ensure(self.stage == Stage::Idle)?;
+            ensure(self.separate_start.is_none() || self.endpoints.is_some())?;
             self.sa.i = u64::from_be_bytes(rand()?).max(1);
-            self.sa.ni = rand::<32>()?.to_vec();
-            let (sk, pk) = self.c.provider.initiate(self.c.groups[0])?;
-            self.private = Some(sk);
-            self.first_ke = pk;
+            self.sa.ni = Bytes::from_slice(&rand::<32>()?)?;
+            self.first_ke = self.offer(0)?;
             self.stage = Stage::Init;
             return self.send_init(out);
         }
         ensure(self.established())?;
+        if self.id == u32::MAX {
+            self.close_exhausted(out);
+            return Ok(());
+        }
         match cmd {
             Command::Start => Err(Error),
             Command::Ping | Command::Delete => {
                 let del = matches!(cmd, Command::Delete);
                 self.stage = Stage::Info(del);
-                self.seal(
-                    37,
-                    if del {
-                        vec![(42, vec![1, 0, 0, 0])]
-                    } else {
-                        vec![]
-                    },
-                    out,
-                )
+                let payload = del.then(|| Payload::new(42, &[1, 0, 0, 0]));
+                self.seal_payloads(37, payload.into_iter(), out)
             }
             _ => self.begin_create(cmd, out),
         }
     }
-    fn begin_create(&mut self, cmd: Command, out: &mut Vec<Action>) -> Result<()> {
+    fn esp_reachability(
+        &mut self,
+        transport: EspTransport,
+        reachable: bool,
+        out: &mut Actions,
+    ) -> Result<()> {
+        ensure(
+            self.established()
+                && !self.children.is_empty()
+                && self.tcp
+                && self.separate_negotiated
+                && self.esp_selected.is_none(),
+        )?;
+        if self.nat_detected {
+            ensure(transport == EspTransport::Udp4500)?;
+        } else {
+            ensure(matches!(
+                transport,
+                EspTransport::DirectIp | EspTransport::Udp4500
+            ))?;
+        }
+        if reachable {
+            self.esp_selected = Some(transport);
+        } else if transport == EspTransport::DirectIp {
+            ensure(self.initiator)?;
+            ensure(!self.direct_probe_failed)?;
+            self.direct_probe_failed = true;
+            out.push(Action::ProbeEspUdp);
+        } else {
+            ensure(self.initiator && (self.nat_detected || self.direct_probe_failed))?;
+            if self.id == u32::MAX {
+                self.fallback_after_delete = true;
+                self.close_exhausted(out);
+                return Ok(());
+            }
+            struct FallbackDelete<'a> {
+                peer: &'a mut PeerState,
+                out: &'a mut Actions,
+                committed: bool,
+            }
+            impl Drop for FallbackDelete<'_> {
+                fn drop(&mut self) {
+                    if !self.committed {
+                        self.peer.fallback_after_delete = true;
+                        self.peer.close(self.out);
+                    }
+                }
+            }
+            let mut delete = FallbackDelete {
+                peer: self,
+                out,
+                committed: false,
+            };
+            if delete.peer.control(Command::Delete, delete.out).is_ok() {
+                delete.peer.fallback_after_delete = true;
+                delete.committed = true;
+            }
+        }
+        Ok(())
+    }
+    fn begin_create(&mut self, cmd: Command, out: &mut Actions) -> Result<()> {
         let ike = matches!(cmd, Command::RekeyIke);
+        ensure(ike || self.children.len() < self.child_limit)?;
         let replace = match cmd {
             Command::RekeyChild => Some(*self.children.last().ok_or(Error)?),
             Command::RekeySpi(spi) => {
-                Some(*self.children.iter().find(|c| c.0 == spi).ok_or(Error)?)
+                Some(*self.children.iter().find(|c| c.local == spi).ok_or(Error)?)
             }
             _ => None,
         };
+        let policy = replace.map_or(self.esp_iv_policy, |old| EspIvPolicy::selected(old.iv));
         self.pending = Pending {
             ike,
-            replace,
+            replace: replace.map(InstalledChild::spis),
+            iv: replace.map_or_default(|old| old.iv),
             local: new_spi(ike)?,
-            ni: rand::<32>()?.to_vec(),
+            ni: Bytes::from_slice(&rand::<32>()?)?,
             ..Default::default()
         };
-        let mut b = vec![];
-        if let Some((spi, _)) = replace {
-            b.push((41, [&[3, 4, 64, 9][..], &spi.to_be_bytes()].concat()))
-        }
-        b.push((33, self.c.sa(ike, &self.pending.local, true)?));
-        b.push((40, self.pending.ni.clone()));
-        b.push(self.offer(0)?);
-        if !ike {
-            self.c.selectors(&mut b)
-        }
-        self.stage = Stage::Create;
-        self.seal(36, b, out)
-    }
-    fn offer(&mut self, n: usize) -> Result<(u8, Vec<u8>)> {
-        let g = self.c.groups[n];
-        let (sk, pk) = self.c.provider.initiate(g)?;
-        self.private = Some(sk);
-        Ok(ke(g, pk))
-    }
-    fn send_init(&mut self, out: &mut Vec<Action>) -> Result<()> {
-        let mut b = vec![];
-        if !self.cookie.is_empty() {
-            b.push(notify(16390, &self.cookie))
-        }
-        b.push((33, self.c.sa(true, &[], true)?));
-        b.push(ke(self.c.groups[0], self.first_ke.clone()));
-        b.push((
-            40,
-            if self.initiator {
-                self.sa.ni.clone()
-            } else {
-                self.sa.nr.clone()
-            },
-        ));
-        b.push(notify(16431, &[0, 5]));
-        if self.initiator || self.negotiated_frag {
-            b.push(notify(16430, &[]))
-        }
-        if let Some((local, remote)) = self.endpoints {
-            for (code, addr) in [(16388, local), (16389, remote)] {
-                b.push(notify(
-                    code,
-                    &crate::transport::nat_detection(self.sa.i, self.sa.r, addr),
-                ))
+        self.with_bodies(|peer, b| {
+            let mut request = InitiatorRekeyRollback {
+                peer,
+                resume: None,
+                committed: false,
+            };
+            let peer = &mut *request.peer;
+            if let Some(old) = replace {
+                b.push(41, &[&[3, 4, 64, 9], &old.local.to_be_bytes()])?;
             }
-        }
-        if self.c.groups.len() > 1 {
-            b.push(notify(16438, &[]))
-        }
-        if self.c.ppk.is_some() && (self.initiator || self.negotiated_ppk) {
-            b.push(notify(16435, &[]))
-        }
-        let packet = Message {
-            header: self.header(34),
-            payloads: views(&b),
-        }
-        .encode()
-        .map_err(|_| Error)?;
-        if self.initiator {
-            self.sa.init_i = packet.clone()
-        } else {
-            self.sa.init_r = packet.clone()
-        }
-        self.send(vec![packet], out);
-        Ok(())
+            peer.c.push_sa(b, ike, &peer.pending.local, true, policy)?;
+            b.push(40, &[&peer.pending.ni])?;
+            b.ke(peer.c.groups[0], &peer.offer(0)?)?;
+            if !ike {
+                peer.c.selectors(b)?
+            }
+            peer.seal(36, b, out)?;
+            peer.stage = Stage::Create;
+            request.committed = true;
+            Ok(())
+        })
+    }
+    fn offer(&mut self, n: usize) -> Result<Bytes<MAX_KE_BYTES>> {
+        let mut public = Bytes::default();
+        let mut private = ResetOnDrop::new(&mut self.private);
+        let len = self.c.provider.initiate_into(
+            self.c.groups[n],
+            &mut public.data,
+            private.value.insert(Secret::empty()),
+        )?;
+        ensure(len <= MAX_KE_BYTES)?;
+        public.len = len;
+        private.committed = true;
+        Ok(public)
+    }
+    fn send_init(&mut self, out: &mut Actions) -> Result<()> {
+        self.with_bodies(|peer, b| {
+            if !peer.cookie.is_empty() {
+                b.notify(16390, &peer.cookie)?
+            }
+            peer.c.push_sa(b, true, &[], true, peer.esp_iv_policy)?;
+            b.ke(peer.c.groups[0], &peer.first_ke)?;
+            b.push(
+                40,
+                &[if peer.initiator {
+                    &peer.sa.ni
+                } else {
+                    &peer.sa.nr
+                }],
+            )?;
+            b.notify(16431, &[0, 5])?;
+            if peer.initiator || peer.negotiated_frag {
+                b.notify(16430, &[])?
+            }
+            if let Some((local, remote)) = peer.endpoints {
+                for (code, addr) in [(16388, local), (16389, remote)] {
+                    b.notify(
+                        code,
+                        &crate::transport::nat_detection(peer.sa.i, peer.sa.r, addr),
+                    )?;
+                }
+            }
+            if peer.c.groups.len() > 1 {
+                b.notify(16438, &[])?
+            }
+            if peer.c.ppk.is_some() && (peer.initiator || peer.negotiated_ppk) {
+                b.notify(16435, &[])?
+            }
+            if peer.separate_start.is_some() && (peer.initiator || peer.separate_negotiated) {
+                b.notify(PRIVATE_SEPARATE_TRANSPORTS, &[])?
+            }
+            peer.staging.encode(peer.header(34), b.views())?;
+            let transcript = if peer.initiator {
+                &mut peer.init_i
+            } else {
+                &mut peer.init_r
+            };
+            transcript.clear();
+            transcript.extend_from_slice(peer.staging.view().get(0).ok_or(Error)?);
+            peer.send_staged(out);
+            Ok(())
+        })
     }
     fn init_error(
-        &self,
+        &mut self,
         h: Header,
         code: wire::NotifyError,
         data: &[u8],
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
         ensure(!self.initiator)?;
-        let b = vec![notify(code as u16, data)];
-        let packet = Message {
-            header: Header {
+        self.send_init_notify(
+            Header {
                 flags: 32,
                 responder: 0,
                 ..h
             },
-            payloads: views(&b),
-        }
-        .encode()
-        .map_err(|_| Error)?;
-        out.push(Action::SendPackets(vec![packet]));
+            code as u16,
+            data,
+            out,
+        )
+    }
+    fn send_init_notify(
+        &mut self,
+        header: Header,
+        code: u16,
+        data: &[u8],
+        out: &mut Actions,
+    ) -> Result<()> {
+        let mut body = [0; 68];
+        let end = 4 + data.len();
+        let body = body.get_mut(..end).ok_or(Error)?;
+        body[2..4].copy_from_slice(&code.to_be_bytes());
+        body[4..].copy_from_slice(data);
+        self.staging
+            .encode(header, [Payload::new(41, body)].into_iter())?;
+        out.0.push(Queued::Transient);
         Ok(())
     }
     fn init_packet(
         &mut self,
-        m: &Message,
+        m: &MessageView,
         raw: &[u8],
         source: SocketAddr,
         half: usize,
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
-        let p = &m.payloads;
+        let p = m.payloads;
         let h = m.header;
         if !self.admit(p, h, source, half, out)? {
             return Ok(());
@@ -837,14 +1768,18 @@ impl Peer {
     }
     fn init_negotiated(
         &mut self,
-        m: &Message,
+        m: &MessageView,
         raw: &[u8],
         source: SocketAddr,
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
-        let p = &m.payloads;
+        let p = m.payloads;
         let h = m.header;
-        if self.c.check_sa(p, true, 0, true).is_err() {
+        if self
+            .c
+            .check_sa(p, true, 0, true, self.esp_iv_policy, self.initiator)
+            .is_err()
+        {
             return self.init_error(h, wire::NotifyError::NoProposalChosen, &[], out);
         }
         if share(p, self.c.groups[0]).is_err() {
@@ -856,7 +1791,7 @@ impl Peer {
             );
         }
         let float = self.capabilities(p, h, source)?;
-        let nonce = one(p, 40)?;
+        one(p, 40)?;
         let g = self.c.groups[0];
         let v = share(p, g)?;
         if matches!(g, Group::Kem768 | Group::Kem1024)
@@ -867,47 +1802,108 @@ impl Peer {
             }
             return self.init_error(h, wire::NotifyError::InvalidSyntax, &[], out);
         }
-        let secret = if self.initiator {
-            let shared = self
+        let mut rollback = NegotiationRollback {
+            peer: self,
+            committed: false,
+        };
+        rollback.peer.finish_init(m, raw, float, out)?;
+        rollback.committed = true;
+        Ok(())
+    }
+
+    fn finish_init(
+        &mut self,
+        m: &MessageView,
+        raw: &[u8],
+        float: bool,
+        out: &mut Actions,
+    ) -> Result<()> {
+        let h = m.header;
+        let nonce = one(m.payloads, 40)?;
+        let g = self.c.groups[0];
+        let v = share(m.payloads, g)?;
+        let mut secret = Secret::empty();
+        if self.initiator {
+            Self::finish_exchange(
+                self.c.provider.as_ref(),
+                &mut self.private,
+                g,
+                v,
+                &mut secret,
+            )?;
+            self.sa.r = h.responder;
+            self.sa.nr = Bytes::from_slice(nonce)?;
+            self.init_r.clear();
+            self.init_r.extend_from_slice(raw);
+        } else {
+            let mut pk = Bytes::default();
+            let Ok(len) = self
                 .c
                 .provider
-                .finish(g, self.private.take().ok_or(Error)?, v)?;
-            self.sa.r = h.responder;
-            self.sa.nr = nonce.to_vec();
-            self.sa.init_r = raw.to_vec();
-            shared
-        } else {
-            let Ok((shared, pk)) = self.c.provider.respond(g, v) else {
+                .respond_into(g, v, &mut pk.data, &mut secret)
+            else {
                 return self.init_error(h, wire::NotifyError::InvalidSyntax, &[], out);
             };
             self.sa.i = h.initiator;
             self.sa.r = u64::from_be_bytes(rand()?).max(1);
-            self.sa.ni = nonce.to_vec();
-            self.sa.nr = rand::<32>()?.to_vec();
-            self.sa.init_i = raw.to_vec();
+            self.sa.ni = Bytes::from_slice(nonce)?;
+            self.sa.nr = Bytes::from_slice(&rand::<32>()?)?;
+            self.init_i.clear();
+            self.init_i.extend_from_slice(raw);
+            ensure(len <= MAX_KE_BYTES)?;
+            pk.len = len;
             self.first_ke = pk;
-            self.send_init(out)?;
-            shared
+        }
+        let schedule = Schedule {
+            provider: self.c.provider.as_ref(),
+            prf: self.c.prf,
+            ni: &self.sa.ni,
+            nr: &self.sa.nr,
+            spi_i: self.sa.i,
+            spi_r: self.sa.r,
         };
-        self.sa.keys = Some(self.sa.schedule(&self.c).initial(secret)?);
-        if float {
+        let mut keys = ResetOnDrop::new(&mut self.sa.keys);
+        schedule.initial_into(&secret, keys.value.insert(Keys::default()))?;
+        keys.committed = true;
+        drop(keys);
+        if !self.initiator {
+            self.send_init(out)?;
+        }
+        if self.tcp && !self.separate_negotiated {
+            self.esp_selected = Some(EspTransport::Tcp);
+        } else if !self.tcp && self.separate_negotiated {
+            self.esp_selected = Some(if self.nat_detected {
+                EspTransport::Udp4500
+            } else {
+                EspTransport::DirectIp
+            });
+        }
+        if self.separate_negotiated && !self.tcp {
+            self.tcp = true;
+            out.push(if self.initiator {
+                Action::ConnectTcp
+            } else {
+                Action::AwaitTcp
+            });
+        }
+        if float && !self.separate_negotiated {
             out.push(Action::FloatTo4500)
         }
         self.advance(1, out)
     }
     fn admit(
         &mut self,
-        p: &[Payload],
+        p: Payloads<'_>,
         h: Header,
         source: SocketAddr,
         half: usize,
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<bool> {
         if self.initiator {
             ensure(h.initiator == self.sa.i)?;
             if let Some(cookie) = note(p, 16390)? {
                 ensure(h.responder == 0 && p.len() == 1 && self.cookie.is_empty())?;
-                self.cookie = cookie.to_vec();
+                self.cookie = Bytes::from_slice(cookie)?;
                 self.send_init(out)?;
                 return Ok(false);
             }
@@ -915,39 +1911,60 @@ impl Peer {
         } else {
             ensure(h.responder == 0)?;
             if half >= self.c.half_open_limit {
-                let cookie = self.c.provider.prf(
+                let v4;
+                let v6;
+                let address: &[u8] = match source.ip() {
+                    std::net::IpAddr::V4(ip) => {
+                        v4 = ip.octets();
+                        &v4
+                    }
+                    std::net::IpAddr::V6(ip) => {
+                        v6 = ip.octets();
+                        &v6
+                    }
+                };
+                let mut cookie = Secret::empty();
+                self.c.provider.prf_into(
                     self.c.prf,
                     self.c.cookie_key.expose(),
-                    &[
-                        &h.initiator.to_be_bytes(),
-                        source.ip().to_string().as_bytes(),
-                        one(p, 40)?,
-                    ],
+                    &[&h.initiator.to_be_bytes(), address, one(p, 40)?],
+                    &mut cookie,
                 );
+                ensure(cookie.expose().len() == self.c.prf.output_len())?;
                 if !matches_tag(cookie.expose(), note(p, 16390)?.unwrap_or_default()) {
-                    let b = vec![notify(16390, cookie.expose())];
-                    let v = Message {
-                        header: Header { flags: 32, ..h },
-                        payloads: views(&b),
-                    }
-                    .encode()
-                    .map_err(|_| Error)?;
-                    out.push(Action::SendPackets(vec![v]));
+                    self.send_init_notify(Header { flags: 32, ..h }, 16390, cookie.expose(), out)?;
                     return Ok(false);
                 }
             }
         }
         Ok(true)
     }
-    fn capabilities(&mut self, p: &[Payload], h: Header, source: SocketAddr) -> Result<bool> {
+    fn capabilities(&mut self, p: Payloads<'_>, h: Header, source: SocketAddr) -> Result<bool> {
         self.negotiated_frag = note(p, 16430)?.is_some();
         let mut float = false;
-        if let (Some((local, _)), Some(src), Some(dst)) =
-            (self.endpoints, note(p, 16388)?, note(p, 16389)?)
-        {
-            let hash = |addr| crate::transport::nat_detection(h.initiator, h.responder, addr);
-            float = !self.tcp && (src != hash(source) || dst != hash(local));
+        let src = note(p, 16388)?;
+        let dst = note(p, 16389)?;
+        if self.separate_start.is_some() {
+            ensure(self.endpoints.is_some() && src.is_some() && dst.is_some())?;
         }
+        if let (Some((local, _)), Some(src), Some(dst)) = (self.endpoints, src, dst) {
+            let hash = |addr| crate::transport::nat_detection(h.initiator, h.responder, addr);
+            self.local_nat = dst != hash(local);
+            self.nat_detected = src != hash(source) || self.local_nat;
+            float = !self.tcp && self.nat_detected;
+        }
+        let separate = p
+            .iter()
+            .filter(|item| item.kind == 41)
+            .try_fold(None, |found, item| {
+                let notify = wire::notification(item.body).map_err(|_| Error)?;
+                if notify.code != PRIVATE_SEPARATE_TRANSPORTS {
+                    return Ok(found);
+                }
+                ensure(found.is_none() && notify.protocol == 0 && notify.spi.is_empty())?;
+                Ok(Some(()))
+            })?;
+        self.separate_negotiated = self.separate_start.is_some() && separate.is_some();
         ensure(
             note(p, 16431)?
                 .ok_or(Error)?
@@ -968,32 +1985,31 @@ impl Peer {
         )?;
         Ok(float)
     }
-    fn advance(&mut self, n: usize, out: &mut Vec<Action>) -> Result<()> {
+    fn advance(&mut self, n: usize, out: &mut Actions) -> Result<()> {
         self.id = self.id.checked_add(1).ok_or(Error)?;
         if n < self.c.groups.len() {
             self.stage = Stage::Intermediate(n);
             if self.initiator {
-                let b = vec![self.offer(n)?];
-                self.seal(43, b, out)?
+                self.with_bodies(|peer, b| {
+                    b.ke(peer.c.groups[n], &peer.offer(n)?)?;
+                    peer.seal(43, b, out)
+                })?
             }
         } else {
             self.stage = Stage::Auth;
             if self.negotiated_ppk {
-                let k = self.sa.keys()?;
-                let copy = |s: &Secret| Secret::new(s.expose());
-                let duplicate = Keys {
-                    d: copy(&k.d),
-                    ei: copy(&k.ei),
-                    er: copy(&k.er),
-                    pi: copy(&k.pi),
-                    pr: copy(&k.pr),
-                };
+                let mut mixed = Keys::default();
+                self.sa.keys()?.copy_to(&mut mixed)?;
                 let ppk = self.c.ppk.as_ref().ok_or(Error)?;
-                let mixed = self.sa.schedule(&self.c).mix_ppk(duplicate, &ppk.key)?;
-                self.unmixed = self.sa.keys.replace(mixed);
+                self.sa
+                    .schedule(&self.c)
+                    .mix_ppk_in_place(&mut mixed, &ppk.key)?;
+                let active = self.sa.keys.as_mut().ok_or(Error)?;
+                active.copy_to(self.unmixed.insert(Keys::default()))?;
+                mixed.copy_to(self.sa.keys.insert(Keys::default()))?;
             }
             if self.initiator {
-                self.send_auth(out)?
+                self.send_auth(None, out)?
             }
         }
         if !self.initiator {
@@ -1001,57 +2017,106 @@ impl Peer {
         }
         Ok(())
     }
-    fn signed(&self, i: bool, id: &[u8], keys: &Keys) -> Secret {
-        self.sa.transcript.signed(
-            &self.sa.schedule(&self.c),
-            keys,
-            i,
-            if i { &self.sa.init_i } else { &self.sa.init_r },
-            id,
-            self.id,
-        )
+    fn with_bodies<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self, &mut Bodies) -> Result<T>,
+    ) -> Result<T> {
+        let mut bodies = std::mem::take(&mut self.bodies);
+        let result = run(self, &mut bodies);
+        bodies.reset();
+        self.bodies = bodies;
+        result
     }
-    fn sign(&self, id: &[u8], keys: &Keys) -> Result<Vec<u8>> {
-        let data = self.signed(self.initiator, id, keys);
-        wire::encode_auth(
-            self.c.scheme,
-            &self
-                .c
-                .provider
-                .sign(self.c.scheme, &self.c.signing, data.expose())?,
-        )
-        .map_err(|_| Error)
+    fn signed_operation<T>(
+        &mut self,
+        initiator: bool,
+        fallback: bool,
+        id: &[u8],
+        run: impl FnOnce(&Config, &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        struct WipeScratch<'a>(&'a mut [u8]);
+        impl Drop for WipeScratch<'_> {
+            fn drop(&mut self) {
+                self.0.zeroize();
+            }
+        }
+
+        let keys = if fallback {
+            self.unmixed.as_ref().ok_or(Error)?
+        } else {
+            self.sa.keys()?
+        };
+        let init = if initiator {
+            &self.init_i
+        } else {
+            &self.init_r
+        };
+        let scratch = WipeScratch(self.signed.as_mut_slice());
+        self.transcript
+            .signed_into(
+                &self.sa.schedule(&self.c),
+                keys,
+                initiator,
+                init,
+                id,
+                self.id,
+                scratch.0,
+            )
+            .and_then(|len| run(&self.c, &scratch.0[..len]))
     }
-    fn send_auth(&mut self, out: &mut Vec<Action>) -> Result<()> {
-        let id = [&[11, 0, 0, 0][..], &self.c.local_id].concat();
-        let sig = self.sign(&id, self.sa.keys()?)?;
-        let mut b = vec![
-            (if self.initiator { 35 } else { 36 }, id.clone()),
-            (39, sig),
-        ];
+    fn sign_into(&mut self, id: &[u8], fallback: bool, output: &mut [u8]) -> Result<usize> {
+        self.signed_operation(self.initiator, fallback, id, |cfg, data| {
+            cfg.provider
+                .sign_into(cfg.scheme, &cfg.signing, data, output)
+        })
+    }
+    fn send_auth(&mut self, rejection: Option<u16>, out: &mut Actions) -> Result<()> {
+        self.with_bodies(|peer, b| {
+            b.push(
+                if peer.initiator { 35 } else { 36 },
+                &[&[11, 0, 0, 0], &peer.c.local_id],
+            )?;
+            peer.auth_payloads(b)?;
+            if let Some(code) = rejection {
+                b.notify(code, &[])?;
+            } else {
+                peer.pending.local = new_spi(false)?;
+                let policy = if peer.initiator {
+                    peer.esp_iv_policy
+                } else {
+                    EspIvPolicy::selected(peer.pending.iv)
+                };
+                peer.c
+                    .push_sa(b, false, &peer.pending.local, false, policy)?;
+                peer.c.selectors(b)?;
+            }
+            peer.seal(35, b, out)
+        })
+    }
+    fn auth_payloads(&mut self, b: &mut Bodies) -> Result<()> {
+        let (algorithm, expected) = wire::auth_algorithm(self.c.scheme);
+        let mut sig = [0; MAX_SIGNATURE_BYTES];
+        let len = self.sign_into(b.body(0), false, &mut sig)?;
+        ensure(len == expected)?;
+        b.push(39, &[&[14, 0, 0, 0], &algorithm, &sig[..len]])?;
         if self.negotiated_ppk {
             let ppk = self.c.ppk.as_ref().ok_or(Error)?;
             if self.initiator {
-                b.push(notify(16436, &[&[2][..], &ppk.id].concat()));
-                if !ppk.mandatory {
-                    b.push(notify(
-                        16437,
-                        &self.sign(&id, self.unmixed.as_ref().ok_or(Error)?)?[4..],
-                    ))
+                let optional = !ppk.mandatory;
+                b.push(41, &[&[0, 0, 64, 52, 2], &ppk.id])?;
+                if optional {
+                    let len = self.sign_into(b.body(0), true, &mut sig)?;
+                    ensure(len == expected)?;
+                    b.push(41, &[&[0, 0, 64, 53], &algorithm, &sig[..len]])?;
                 }
             } else {
-                b.push(notify(16436, &[]))
+                b.notify(16436, &[])?;
             }
         }
-        self.pending.local = new_spi(false)?;
-        b.push((33, self.c.sa(false, &self.pending.local, false)?));
-        self.c.selectors(&mut b);
-        self.seal(35, b, out)
+        Ok(())
     }
-    fn auth(&mut self, p: &[Payload], out: &mut Vec<Action>) -> Result<()> {
-        let id = one(p, if self.initiator { 36 } else { 35 })?;
-        ensure(id[0] == 11 && id[4..] == self.c.peer_id)?;
-        let mut sig = one(p, 39)?.to_vec();
+    fn verify_auth(&mut self, p: Payloads<'_>, id: &[u8]) -> Result<bool> {
+        let mut signature = wire::authentication(one(p, 39)?).map_err(|_| Error)?;
         let mut fallback = false;
         if self.negotiated_ppk {
             let ppk = self.c.ppk.as_ref().ok_or(Error)?;
@@ -1059,169 +2124,256 @@ impl Peer {
             let accepted = if self.initiator {
                 identity.is_some()
             } else {
-                identity.ok_or(Error)? == [&[2][..], &ppk.id].concat()
+                identity.ok_or(Error)?.strip_prefix(&[2]) == Some(ppk.id.as_slice())
             };
             if !accepted {
                 ensure(!ppk.mandatory)?;
                 if !self.initiator {
-                    sig = [&[14, 0, 0, 0][..], note(p, 16437)?.ok_or(Error)?].concat()
+                    signature = wire::authentication_data(note(p, 16437)?.ok_or(Error)?)
+                        .map_err(|_| Error)?;
                 }
                 fallback = true;
             }
         }
-        let (scheme, sig) = wire::authentication(&sig).map_err(|_| Error)?;
+        let (scheme, sig) = signature;
         ensure(scheme as u8 == self.c.scheme as u8)?;
-        let keys = if fallback {
-            self.unmixed.as_ref().ok_or(Error)?
-        } else {
-            self.sa.keys()?
-        };
-        let data = self.signed(!self.initiator, id, keys);
-        self.c
-            .provider
-            .verify(scheme, &self.c.peer_key, data.expose(), sig)?;
-        self.c.check_ts(p)?;
-        self.pending.remote = self.c.check_sa(p, false, 4, false)?;
+        self.signed_operation(!self.initiator, fallback, id, |cfg, data| {
+            cfg.provider.verify(scheme, &cfg.peer_key, data, sig)
+        })?;
+        Ok(fallback)
+    }
+    fn auth(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
+        let id = one(p, if self.initiator { 36 } else { 35 })?;
+        ensure(id[0] == 11 && id[4..] == self.c.peer_id)?;
+        let fallback = self.verify_auth(p, id)?;
         if fallback {
-            self.sa.keys = self.unmixed.take();
-            self.negotiated_ppk = false
+            let previous = self.unmixed.as_ref().ok_or(Error)?;
+            previous.copy_to(self.sa.keys.insert(Keys::default()))?;
+            self.negotiated_ppk = false;
         }
         self.unmixed = None;
-        if !self.initiator {
-            self.send_auth(out)?
+        self.auth_child(p, out)
+    }
+    fn auth_child(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
+        // The AUTH signature was verified. A protected Child-only error
+        // does not invalidate the authenticated IKE SA (RFC 7296 §2.21.2).
+        if self.initiator {
+            let mut rejected = None;
+            for payload in p.iter().filter(|item| item.kind == 41) {
+                let n = wire::notification(payload.body).map_err(|_| Error)?;
+                if n.code < 16384 {
+                    ensure(
+                        matches!(n.code, 14 | 34 | 36 | 37 | 38 | 43)
+                            && n.spi.is_empty()
+                            && n.data.is_empty(),
+                    )?;
+                    rejected = Some(n.code);
+                }
+            }
+            if let Some(code) = rejected {
+                return self.reject_auth_child(code, out);
+            }
         }
-        self.pending.ni = self.sa.ni.clone();
-        self.pending.nr = self.sa.nr.clone();
+        let Ok((spi, iv)) = self
+            .c
+            .check_sa(p, false, 4, false, self.esp_iv_policy, self.initiator)
+        else {
+            return self.reject_auth_child(wire::NotifyError::NoProposalChosen as u16, out);
+        };
+        if self.c.check_ts(p).is_err() {
+            return self.reject_auth_child(wire::NotifyError::TsUnacceptable as u16, out);
+        }
+        self.pending.remote = Bytes::from_slice(spi)?;
+        self.pending.iv = iv;
+        if !self.initiator {
+            self.send_auth(None, out)?
+        }
+        self.pending.ni = self.sa.ni;
+        self.pending.nr = self.sa.nr;
         self.complete(out)
     }
-    fn seal(&mut self, exchange: u8, b: Bodies, out: &mut Vec<Action>) -> Result<()> {
-        let mut plain = vec![];
-        wire::append_chain(&mut plain, &views(&b)).map_err(|_| Error)?;
-        let inner = b.first().map_or(0, |x| x.0);
-        let frag = !self.tcp && plain.len() + 57 > self.mtu;
-        ensure(!frag || self.negotiated_frag)?;
-        let limit = if frag {
-            self.mtu - 61
-        } else {
-            plain.len().max(1)
-        };
-        let count = plain.len().div_ceil(limit).max(1);
-        ensure(count <= 128 && plain.len() <= 65503)?;
-        let mut packets = vec![];
-        for j in 0..count {
-            let part = &plain[j * limit..((j + 1) * limit).min(plain.len())];
-            let mut padded = part.to_vec();
-            padded.push(0);
-            let iv = self.sa.iv.to_be_bytes();
-            self.sa.iv = self.sa.iv.checked_add(1).ok_or(Error)?;
-            let mut buf = vec![];
-            if frag {
-                buf.extend(((j + 1) as u16).to_be_bytes());
-                buf.extend((count as u16).to_be_bytes())
-            }
-            buf.resize(buf.len() + 8 + padded.len() + 16, 0);
-            let mut packet = Message {
-                header: self.header(exchange),
-                payloads: vec![Payload {
-                    kind: if frag { 53 } else { 46 },
-                    inner: if j == 0 { inner } else { 0 },
-                    critical: false,
-                    body: &buf,
-                }],
-            }
-            .encode()
-            .map_err(|_| Error)?;
-            packet.truncate(if frag { 36 } else { 32 });
-            let data = self.crypt(true, &packet, &iv, &padded)?;
-            if j == 0 {
-                self.request_aad = packet[..32].to_vec();
-                self.request_aad[16] = 46
-            }
-            packet.extend(iv);
-            packet.extend(data);
-            packets.push(packet);
+    fn reject_auth_child(&mut self, code: u16, out: &mut Actions) -> Result<()> {
+        if !self.initiator {
+            self.send_auth(Some(code), out)?
         }
-        self.request_plain = plain;
-        self.send(packets, out);
-        Ok(())
+        self.pending = Pending::default();
+        out.push(Action::Audit(Audit::ChildRejected(code)));
+        self.finish_auth()
     }
-    fn crypt(&self, enc: bool, aad: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-        let k = self.sa.keys()?;
-        let sk = if enc == self.initiator { &k.ei } else { &k.er };
-        let key = Secret::new(&sk.expose()[..32]);
-        let nonce = [&sk.expose()[32..], iv].concat();
-        self.c.provider.aead(
-            self.c.cipher,
-            enc,
-            &key,
-            nonce.as_slice().try_into().map_err(|_| Error)?,
-            aad,
-            data,
+    fn seal_notify(&mut self, exchange: u8, code: u16, out: &mut Actions) -> Result<()> {
+        let [hi, lo] = code.to_be_bytes();
+        self.seal_payloads(
+            exchange,
+            [Payload::new(41, &[0, 0, hi, lo])].into_iter(),
+            out,
         )
     }
-    fn open(&mut self, m: &Message, raw: &[u8]) -> Result<Option<Opened>> {
+    fn seal(&mut self, exchange: u8, b: &Bodies, out: &mut Actions) -> Result<()> {
+        self.seal_payloads(exchange, b.views(), out)
+    }
+    fn seal_payloads<'a>(
+        &mut self,
+        exchange: u8,
+        payloads: impl Iterator<Item = Payload<'a>> + Clone,
+        out: &mut Actions,
+    ) -> Result<()> {
+        self.stage_payloads(exchange, payloads)?;
+        self.send_staged(out);
+        Ok(())
+    }
+    fn stage_payloads<'a>(
+        &mut self,
+        exchange: u8,
+        payloads: impl Iterator<Item = Payload<'a>> + Clone,
+    ) -> Result<()> {
+        let mut plain = std::mem::take(&mut self.request_plain);
+        plain.zeroize();
+        let result = (|| {
+            let len = wire::chain_len(payloads.clone()).map_err(|_| Error)?;
+            ensure(len <= wire::MAX_OUTBOUND_PLAIN)?;
+            plain.resize(len, 0);
+            let inner = payloads.clone().next().map_or(0, |p| p.kind);
+            wire::encode_chain_into(payloads, &mut plain).map_err(|_| Error)?;
+            self.stage_encoded(exchange, inner, &plain)
+        })();
+        if exchange != 43 || result.is_err() {
+            plain.zeroize();
+            self.request_aad.zeroize();
+        }
+        self.request_plain = plain;
+        result
+    }
+    fn stage_encoded(&mut self, exchange: u8, inner: u8, plain: &[u8]) -> Result<()> {
+        let parts = wire::encrypted_parts(
+            inner,
+            plain,
+            (!self.tcp).then_some(self.mtu),
+            self.negotiated_frag,
+        )
+        .map_err(|_| Error)?;
+        let header = self.header(exchange);
+        self.staging.clear();
+        for (index, part) in parts.enumerate() {
+            let iv = self.sa.iv.to_be_bytes();
+            self.sa.iv = self.sa.iv.checked_add(1).ok_or(Error)?;
+            let key = PacketKeys::new(self.sa.keys()?, self.initiator)?;
+            let packet = self.staging.append(part.encoded_len())?;
+            let aad = seal_part(packet, &part, header, iv, key, &self.c)?;
+            if index == 0 {
+                self.request_aad = aad;
+                self.request_aad[16] = 46;
+            }
+        }
+        Ok(())
+    }
+    fn open(&mut self, m: &MessageView, raw: &[u8]) -> Result<Option<Opened>> {
+        // Keep the packet allocation in the peer if the provider unwinds.
+        struct WipeScratch<'a>(&'a mut zeroize::Zeroizing<Vec<u8>>);
+        impl Drop for WipeScratch<'_> {
+            fn drop(&mut self) {
+                self.0.zeroize();
+            }
+        }
+        let scratch = WipeScratch(&mut self.decrypted);
+        let keys = PacketKeys::new(self.sa.keys()?, !self.initiator)?;
         ensure(m.payloads.len() == 1)?;
-        let payload = m.payloads[0];
+        let payload = m.payloads.first().ok_or(Error)?;
         let frag = payload.kind == 53;
         ensure(payload.kind == 46 || (frag && self.negotiated_frag))?;
         let offset = if frag { 4 } else { 0 };
         let b = &payload.body[offset..];
-        let mut plain = self.crypt(false, &raw[..32 + offset], &b[..8], &b[8..])?;
-        let pad = plain.pop().ok_or(Error)? as usize;
-        plain.truncate(plain.len().checked_sub(pad).ok_or(Error)?);
+        ensure(b.len() >= 25)?;
+        scratch.0.extend_from_slice(&b[8..]);
+        keys.crypt(
+            self.c.provider.as_ref(),
+            self.c.cipher,
+            false,
+            &raw[..32 + offset],
+            &b[..8],
+            scratch.0,
+        )?;
+        let body_len = scratch.0.len() - 16;
+        let pad = scratch.0[body_len - 1] as usize;
+        let len = (body_len - 1).checked_sub(pad).ok_or(Error)?;
         if !frag {
             self.fragments.reset();
-            return Ok(Some((
-                raw[..32].try_into().map_err(|_| Error)?,
-                plain,
-                payload.inner,
-            )));
+            let aad = raw[..32].try_into().map_err(|_| Error)?;
+            scratch.0[len..].zeroize();
+            scratch.0.truncate(len);
+            return Ok(Some((aad, std::mem::take(scratch.0), payload.inner)));
         }
         let b = payload.body;
         let index = u16::from_be_bytes([b[0], b[1]]) as usize - 1;
         let count = u16::from_be_bytes([b[2], b[3]]) as usize;
         let f = &mut self.fragments;
-        if !f.insert(m.header, index, count, &plain)? {
-            return Ok(None);
-        }
-        if index == 0 {
+        if f.insert(m.header, index, count, &scratch.0[..len])? && index == 0 {
             f.inner = payload.inner;
             f.first.clear();
             f.first.extend_from_slice(raw)
         }
         Ok(f.assemble())
     }
-    fn exchange(&mut self, n: usize, p: &[Payload]) -> Result<(Secret, Bodies)> {
-        let g = self.c.groups[n];
-        let v = share(p, g)?;
-        if matches!(g, Group::Kem768 | Group::Kem1024) {
-            wire::check_kem(g as u16, self.initiator, v).map_err(|_| Error)?
-        }
-        if self.initiator {
-            Ok((
-                self.c
-                    .provider
-                    .finish(g, self.private.take().ok_or(Error)?, v)?,
-                vec![],
-            ))
+    fn finish_exchange(
+        provider: &dyn Provider,
+        private: &mut Option<Secret>,
+        g: Group,
+        share: &[u8],
+        shared: &mut Secret,
+    ) -> Result<()> {
+        let private = ResetOnDrop::new(private);
+        provider.finish_into(g, private.value.as_ref().ok_or(Error)?, share, shared)
+    }
+    fn exchange(
+        provider: &dyn Provider,
+        private: &mut Option<Secret>,
+        initiator: bool,
+        g: Group,
+        p: Payloads<'_>,
+        b: &mut Bodies,
+        shared: &mut Secret,
+    ) -> Result<()> {
+        let share = Self::exchange_share(p, g, initiator)?;
+        if initiator {
+            Self::finish_exchange(provider, private, g, share, shared)
         } else {
-            let (shared, pk) = self.c.provider.respond(g, v)?;
-            Ok((shared, vec![ke(g, pk)]))
+            let mut public = [0; MAX_KE_BYTES];
+            let len = provider.respond_into(g, share, &mut public, shared)?;
+            b.ke(g, public.get(..len).ok_or(Error)?)
         }
+    }
+    fn exchange_share(p: Payloads<'_>, g: Group, initiator: bool) -> Result<&[u8]> {
+        let share = share(p, g)?;
+        if matches!(g, Group::Kem768 | Group::Kem1024) {
+            wire::check_kem(g as u16, initiator, share).map_err(|_| Error)?;
+        }
+        Ok(share)
+    }
+    fn exchange_pending(&mut self, n: usize, p: Payloads<'_>, b: &mut Bodies) -> Result<()> {
+        self.pending.secrets.push_with(|shared| {
+            Self::exchange(
+                self.c.provider.as_ref(),
+                &mut self.private,
+                self.initiator,
+                self.c.groups[n],
+                p,
+                b,
+                shared,
+            )
+        })
     }
     fn process(
         &mut self,
         x: u8,
-        p: &[Payload],
+        p: Payloads<'_>,
         aad: &[u8],
         plain: &[u8],
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
         match (self.stage, x) {
             (Stage::Intermediate(n), 43) => self.intermediate(n, p, aad, plain, out),
             (Stage::Auth, 35) => self.authenticate(p, out),
             (Stage::Ready, 44) if !self.initiator => {
-                self.seal(44, vec![notify(47, &[])], out)?;
+                self.seal_notify(44, 47, out)?;
                 out.push(Action::Audit(Audit::StateNotFound));
                 self.next()
             }
@@ -1244,24 +2396,22 @@ impl Peer {
                 Ok(())
             }
             (Stage::Ready, 36) if !self.initiator && self.replacement.is_some() => {
-                self.seal(36, vec![notify(43, &[])], out)?;
+                self.seal_notify(36, 43, out)?;
                 self.next()
             }
             (Stage::Ready, 36) if !self.initiator => self.create(p, out),
             (Stage::Create, 36) => self.create(p, out),
             (Stage::Follow(n), 44) => {
                 if !self.initiator {
-                    ensure(note(p, 16441)? == Some(&self.pending.link))?
+                    ensure(note(p, 16441)? == Some(&self.pending.link))?;
                 }
-                let (secret, b) = self.exchange(n, p)?;
-                self.pending.secrets.push(secret);
-                self.follow(n + 1, p, b, out)
+                self.with_bodies(|peer, b| peer.rekey_round(n, p, b, out))
             }
             (_, 37) => self.informational(p, out),
             _ => Err(Error),
         }
     }
-    fn informational(&mut self, p: &[Payload], out: &mut Vec<Action>) -> Result<()> {
+    fn informational(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
         match self.stage {
             Stage::RetireIke => self.finish_ike(p, out),
             Stage::RetireChild {
@@ -1273,7 +2423,12 @@ impl Peer {
                 if let Some(spi) = replacement
                     && note(p, 43)? == Some(&[])
                 {
-                    let other = self.children.iter().find(|c| c.0 == spi).ok_or(Error)?.1;
+                    let other = self
+                        .children
+                        .iter()
+                        .find(|c| c.local == spi)
+                        .ok_or(Error)?
+                        .remote;
                     self.remove_child(spi, out);
                     out.push(Action::Audit(Audit::InstallFailed));
                     self.next()?;
@@ -1297,7 +2452,7 @@ impl Peer {
                 if del {
                     ensure(one(p, 42)? == [1, 0, 0, 0])?
                 }
-                self.seal(37, vec![], out)?;
+                self.seal_payloads(37, std::iter::empty(), out)?;
                 if del {
                     self.close(out)
                 } else {
@@ -1320,15 +2475,44 @@ impl Peer {
     fn intermediate(
         &mut self,
         n: usize,
-        p: &[Payload],
+        p: Payloads<'_>,
         aad: &[u8],
         plain: &[u8],
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
-        let (shared, b) = self.exchange(n, p)?;
-        if !self.initiator {
-            self.seal(43, b, out)?
-        }
+        let mut rollback = NegotiationRollback {
+            peer: self,
+            committed: false,
+        };
+        rollback.peer.finish_intermediate(n, p, aad, plain, out)?;
+        rollback.committed = true;
+        Ok(())
+    }
+
+    fn finish_intermediate(
+        &mut self,
+        n: usize,
+        p: Payloads<'_>,
+        aad: &[u8],
+        plain: &[u8],
+        out: &mut Actions,
+    ) -> Result<()> {
+        let mut shared = Secret::empty();
+        self.with_bodies(|peer, b| {
+            Self::exchange(
+                peer.c.provider.as_ref(),
+                &mut peer.private,
+                peer.initiator,
+                peer.c.groups[n],
+                p,
+                b,
+                &mut shared,
+            )?;
+            if !peer.initiator {
+                peer.stage_payloads(43, b.views())?;
+            }
+            Ok(())
+        })?;
         let local = Intermediate {
             aad: &self.request_aad,
             plaintext: &self.request_plain,
@@ -1342,25 +2526,37 @@ impl Peer {
         } else {
             (remote, local)
         };
-        let mut t = std::mem::take(&mut self.sa.transcript);
-        t.record(&self.sa.schedule(&self.c), self.sa.keys()?, i, r)?;
-        self.sa.transcript = t;
-        let old = self.sa.keys.take().ok_or(Error)?;
-        self.sa.keys = Some(self.sa.schedule(&self.c).stir(old, shared)?);
+        let s = Schedule {
+            provider: self.c.provider.as_ref(),
+            prf: self.c.prf,
+            ni: &self.sa.ni,
+            nr: &self.sa.nr,
+            spi_i: self.sa.i,
+            spi_r: self.sa.r,
+        };
+        self.transcript
+            .record(&s, self.sa.keys.as_ref().ok_or(Error)?, i, r)?;
+        self.request_plain.zeroize();
+        self.request_aad.zeroize();
+
+        let mut next = Keys::default();
+        s.stir_into(self.sa.keys.as_ref().ok_or(Error)?, &shared, &mut next)?;
+        next.copy_to(self.sa.keys.insert(Keys::default()))?;
         self.sa.iv = 0;
-        self.advance(n + 1, out)
+        if !self.initiator {
+            out.cached();
+        }
+        self.advance(n + 1, out)?;
+        if !self.initiator {
+            self.cache_staged();
+        }
+        Ok(())
     }
-    fn authenticate(&mut self, p: &[Payload], out: &mut Vec<Action>) -> Result<()> {
+    fn authenticate(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
         if self.auth(p, out).is_err() {
+            out.unsend();
             if !self.initiator {
-                let code = if self.c.check_ts(p).is_err() {
-                    wire::NotifyError::TsUnacceptable
-                } else if self.c.check_sa(p, false, 4, false).is_err() {
-                    wire::NotifyError::NoProposalChosen
-                } else {
-                    wire::NotifyError::AuthenticationFailed
-                };
-                self.seal(35, vec![notify(code as u16, &[])], out)?;
+                self.seal_notify(35, wire::NotifyError::AuthenticationFailed as u16, out)?;
             }
             out.push(Action::Audit(Audit::AuthenticationFailed));
             self.close(out)
@@ -1373,9 +2569,45 @@ impl Peer {
         self.token += 1;
         Ok(())
     }
-    fn create(&mut self, p: &[Payload], out: &mut Vec<Action>) -> Result<()> {
-        let ike = wire::proposals(one(p, 33)?).map_err(|_| Error)?[0].protocol == 1;
-        let remote = self.c.check_sa(p, ike, if ike { 8 } else { 4 }, true)?;
+    fn finish_auth(&mut self) -> Result<()> {
+        // Keep the AUTH inputs through any signed Child rejection. Once the
+        // outcome is fixed, retransmissions use the cached protected flight.
+        self.sa.keys.as_mut().ok_or(Error)?.retire_auth();
+        self.transcript.clear();
+        self.next()
+    }
+    fn create(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
+        let mut protocol = None;
+        wire::visit_proposals(one(p, 33)?, |_, kind, _, _| {
+            protocol = protocol.or(Some(kind));
+        })
+        .map_err(|_| Error)?;
+        let ike = protocol == Some(1);
+        if !ike && !self.initiator && self.children.len() >= self.child_limit {
+            self.seal_notify(36, 43, out)?;
+            return self.next();
+        }
+        let old = if self.initiator {
+            None
+        } else {
+            self.rekey_target(p, ike)?
+        };
+        let mut policy = self.esp_iv_policy;
+        if let Some(old) = old {
+            policy = EspIvPolicy::selected(old.iv)
+        }
+        if self.initiator && self.pending.replace.is_some() {
+            policy = EspIvPolicy::selected(self.pending.iv)
+        }
+        let (remote, iv) = self.c.check_sa(
+            p,
+            ike,
+            if ike { 8 } else { 4 },
+            true,
+            policy,
+            self.initiator,
+        )?;
+        let remote = Bytes::from_slice(remote)?;
         let nonce = one(p, 40)?;
         ensure(
             nonce.len()
@@ -1387,119 +2619,234 @@ impl Peer {
         if !ike {
             self.c.check_ts(p)?
         }
-        let mut b = vec![];
-        if self.initiator {
-            ensure(ike == self.pending.ike)?;
-            self.pending.nr = nonce.to_vec();
-        } else {
-            let mut replace = None;
-            for payload in p.iter().filter(|v| v.kind == 41) {
-                let n = wire::notification(payload.body).map_err(|_| Error)?;
-                if n.code == 16393 {
-                    ensure(!ike && n.protocol == 3 && replace.is_none() && n.data.is_empty())?;
-                    replace = Some(
-                        *self
-                            .children
-                            .iter()
-                            .find(|x| n.spi == x.1.to_be_bytes())
-                            .ok_or(Error)?,
-                    );
-                }
+        self.with_bodies(|peer, b| {
+            if peer.initiator {
+                ensure(ike == peer.pending.ike)?;
+                peer.pending.nr = Bytes::from_slice(nonce)?;
+            } else {
+                peer.pending = Pending {
+                    ike,
+                    replace: old.map(InstalledChild::spis),
+                    ni: Bytes::from_slice(nonce)?,
+                    nr: Bytes::from_slice(&rand::<32>()?)?,
+                    local: new_spi(ike)?,
+                    ..Default::default()
+                };
+                peer.c
+                    .push_sa(b, ike, &peer.pending.local, true, EspIvPolicy::selected(iv))?;
+                b.push(40, &[&peer.pending.nr])?;
             }
-            self.pending = Pending {
-                ike,
-                replace,
-                ni: nonce.to_vec(),
-                nr: rand::<32>()?.to_vec(),
-                local: new_spi(ike)?,
-                ..Default::default()
-            };
-            b.push((33, self.c.sa(ike, &self.pending.local, true)?));
-            b.push((40, self.pending.nr.clone()));
-        }
-        self.pending.remote = remote;
-        let (secret, ke) = self.exchange(0, p)?;
-        self.pending.secrets.push(secret);
-        b.extend(ke);
-        if !ike && !self.initiator {
-            self.c.selectors(&mut b)
-        }
-        self.follow(1, p, b, out)
+            peer.pending.remote = remote;
+            peer.pending.iv = iv;
+            peer.rekey_round(0, p, b, out)
+        })
     }
-    fn follow(
+    fn rekey_target(&self, p: Payloads<'_>, ike: bool) -> Result<Option<InstalledChild>> {
+        let mut old = None;
+        for payload in p.iter().filter(|v| v.kind == 41) {
+            let n = wire::notification(payload.body).map_err(|_| Error)?;
+            if n.code == 16393 {
+                ensure(!ike && n.protocol == 3 && old.is_none() && n.data.is_empty())?;
+                old = Some(
+                    *self
+                        .children
+                        .iter()
+                        .find(|child| n.spi == child.remote.to_be_bytes())
+                        .ok_or(Error)?,
+                );
+            }
+        }
+        Ok(old)
+    }
+    fn rekey_round(
         &mut self,
         n: usize,
-        p: &[Payload],
-        mut b: Bodies,
-        out: &mut Vec<Action>,
+        p: Payloads<'_>,
+        b: &mut Bodies,
+        out: &mut Actions,
     ) -> Result<()> {
-        let more = n < self.c.groups.len();
-        if !self.initiator {
-            if more {
-                self.pending.link = rand::<16>()?.to_vec();
-                b.push(notify(16441, &self.pending.link))
+        let next = n + 1;
+        let link = if self.initiator {
+            // Reject the response while the outstanding request is still retryable.
+            let link = note(p, 16441)?;
+            ensure(link.is_some() == (next < self.c.groups.len()))?;
+            let g = self.c.groups[n];
+            let share = Self::exchange_share(p, g, true)?;
+            let id = self.id.checked_add(1).ok_or(Error)?;
+            // A final reply may already have staged a successor on the responder.
+            // Keep the data plane usable and stop IKE until the host retires it.
+            let stage = if link.is_some() {
+                Stage::Ready
+            } else {
+                Stage::RekeyAbandoned
+            };
+            let mut response = InitiatorRekeyRollback {
+                peer: self,
+                resume: Some((id, stage)),
+                committed: false,
+            };
+            let peer = &mut *response.peer;
+            peer.pending.secrets.push_with(|shared| {
+                Self::finish_exchange(
+                    peer.c.provider.as_ref(),
+                    &mut peer.private,
+                    g,
+                    share,
+                    shared,
+                )
+            })?;
+            if link.is_none() {
+                peer.complete(out)?;
+                response.committed = true;
+                return Ok(());
             }
-            self.seal(if n == 1 { 36 } else { 44 }, b, out)?;
+            response.committed = true;
+            link
         } else {
-            ensure(note(p, 16441)?.is_some() == more)?
+            let previous_len = self.pending.secrets.len;
+            let mut reply = ResponderRekeyReply {
+                peer: self,
+                state: RekeyReplyState::Sealing(previous_len),
+            };
+            reply.peer.exchange_pending(n, p, b)?;
+            if n == 0 && !reply.peer.pending.ike {
+                reply.peer.c.selectors(b)?;
+            }
+            // Keep earlier rounds eligible for retry. Failed seals consume an IV.
+            reply.peer.stage_rekey_reply(next, b)?;
+            if next == reply.peer.c.groups.len() {
+                reply.state = RekeyReplyState::Completing;
+                // Child SA installation can defer the send. Leave the old
+                // cached flight intact until the local key derivation succeeds.
+                out.cached();
+                reply.peer.complete(out)?;
+                reply.peer.cache_staged();
+                reply.state = RekeyReplyState::Committed;
+                return Ok(());
+            }
+            reply.peer.send_staged(out);
+            reply.state = RekeyReplyState::Committed;
+            None
+        };
+        self.advance_rekey(next, link, b, out)
+    }
+    fn stage_rekey_reply(&mut self, n: usize, b: &mut Bodies) -> Result<()> {
+        let link: Option<[u8; 16]> = if n < self.c.groups.len() {
+            let link = rand()?;
+            b.notify(16441, &link)?;
+            Some(link)
+        } else {
+            None
+        };
+        self.stage_payloads(if n == 1 { 36 } else { 44 }, b.views())?;
+        if let Some(link) = link {
+            self.pending.link = link;
         }
-        if !more {
-            return self.complete(out);
-        }
-        self.stage = Stage::Follow(n);
+        Ok(())
+    }
+    fn advance_rekey(
+        &mut self,
+        n: usize,
+        link: Option<&[u8]>,
+        b: &mut Bodies,
+        out: &mut Actions,
+    ) -> Result<()> {
         self.id = self.id.checked_add(1).ok_or(Error)?;
         if self.initiator {
-            let b = vec![self.offer(n)?, notify(16441, note(p, 16441)?.ok_or(Error)?)];
-            self.seal(44, b, out)?
+            // The preceding response consumed its message ID. If this request
+            // fails, abandon the rekey and keep the next ID on the active SA.
+            let mut request = InitiatorRekeyRollback {
+                resume: Some((self.id, Stage::Ready)),
+                peer: self,
+                committed: false,
+            };
+            let peer = &mut *request.peer;
+            b.reset();
+            b.ke(peer.c.groups[n], &peer.offer(n)?)?;
+            b.notify(16441, link.ok_or(Error)?)?;
+            peer.seal(44, b, out)?;
+            peer.stage = Stage::Follow(n);
+            request.committed = true;
         } else {
+            self.stage = Stage::Follow(n);
             out.push(self.timer(15000))
         }
         Ok(())
     }
-    fn complete(&mut self, out: &mut Vec<Action>) -> Result<()> {
+    fn complete(&mut self, out: &mut Actions) -> Result<()> {
         self.missing = 0;
-        let pending = std::mem::take(&mut self.pending);
-        let mut s = self.sa.schedule(&self.c);
-        s.ni = &pending.ni;
-        s.nr = &pending.nr;
-        if pending.ike {
-            let (i, r) = if self.initiator {
-                (pending.local, pending.remote)
-            } else {
-                (pending.remote, pending.local)
-            };
-            s.spi_i = u64::from_be_bytes(i.try_into().map_err(|_| Error)?);
-            s.spi_r = u64::from_be_bytes(r.try_into().map_err(|_| Error)?);
-            let keys = s.rekey(self.c.prf, &self.sa.keys()?.d, pending.secrets)?;
-            self.successor = Some(Session {
-                i: s.spi_i,
-                r: s.spi_r,
-                keys: Some(keys),
-                ..Default::default()
-            });
-            self.next()?;
-            self.stage = Stage::RetireIke;
-            if self.initiator {
-                self.seal(37, vec![(42, vec![1, 0, 0, 0])], out)?
-            } else {
-                out.push(self.timer(30000))
-            }
-        } else {
-            let keymat = s.child(&self.sa.keys()?.d, pending.secrets)?;
-            self.stage_child(pending.local, pending.remote, pending.replace, keymat, out)?
+        if self.pending.ike {
+            return self.complete_ike_rekey(out);
         }
+        let pending = ResetOnDrop::new(&mut self.pending);
+        let mut schedule = self.sa.schedule(&self.c);
+        schedule.ni = &pending.value.ni;
+        schedule.nr = &pending.value.nr;
+        schedule.child_into(
+            &self.sa.keys()?.d,
+            pending.value.secrets.as_slice(),
+            &mut out.1,
+        )?;
+        let (local, remote, replace, iv) = (
+            pending.value.local,
+            pending.value.remote,
+            pending.value.replace,
+            pending.value.iv,
+        );
+        drop(pending);
+        self.stage_child(local, remote, replace, iv, out)
+    }
+
+    fn complete_ike_rekey(&mut self, out: &mut Actions) -> Result<()> {
+        let mut transition = RekeyTransition {
+            peer: self,
+            committed: false,
+        };
+        let peer = &mut *transition.peer;
+        let pending = ResetOnDrop::new(&mut peer.pending);
+        let (i, r) = if peer.initiator {
+            (&pending.value.local, &pending.value.remote)
+        } else {
+            (&pending.value.remote, &pending.value.local)
+        };
+        let mut schedule = peer.sa.schedule(&peer.c);
+        schedule.ni = &pending.value.ni;
+        schedule.nr = &pending.value.nr;
+        schedule.spi_i = u64::from_be_bytes((&**i).try_into().map_err(|_| Error)?);
+        schedule.spi_r = u64::from_be_bytes((&**r).try_into().map_err(|_| Error)?);
+        let destination = peer.successor.insert(Successor {
+            i: schedule.spi_i,
+            r: schedule.spi_r,
+            keys: Keys::default(),
+        });
+        schedule.rekey_traffic_into(
+            peer.c.prf,
+            &peer.sa.keys()?.d,
+            pending.value.secrets.as_slice(),
+            &mut destination.keys,
+        )?;
+        drop(pending);
+        peer.next()?;
+        peer.stage = Stage::RetireIke;
+        if peer.initiator {
+            peer.seal_payloads(37, [Payload::new(42, &[1, 0, 0, 0])].into_iter(), out)?;
+        } else {
+            out.push(peer.timer(30000));
+        }
+        transition.committed = true;
         Ok(())
     }
+
     fn stage_child(
         &mut self,
-        local: Vec<u8>,
-        remote: Vec<u8>,
+        local: Bytes<8>,
+        remote: Bytes<8>,
         old: Option<(u32, u32)>,
-        keymat: Secret,
-        out: &mut Vec<Action>,
+        iv: EspIv,
+        out: &mut Actions,
     ) -> Result<()> {
-        let inbound = u32::from_be_bytes(local.try_into().map_err(|_| Error)?);
-        let outbound = u32::from_be_bytes(remote.try_into().map_err(|_| Error)?);
+        let inbound = u32::from_be_bytes((&*local).try_into().map_err(|_| Error)?);
+        let outbound = u32::from_be_bytes((&*remote).try_into().map_err(|_| Error)?);
         let exchange = match self.stage {
             Stage::Auth => 35,
             Stage::Follow(_) => 44,
@@ -1507,44 +2854,51 @@ impl Peer {
         };
         // Keep the complete encrypted reply in flight until the host confirms installation.
         if !self.initiator {
-            out.retain(|a| !matches!(a, Action::SendPackets(_)))
+            out.unsend()
         }
         self.stage = Stage::Installing {
             local: inbound,
             remote: outbound,
+            iv,
             old,
             exchange,
         };
         self.token += 1;
-        out.push(Action::InstallChildSa(Child {
+        out.0.push(Queued::Install(StagedChild {
             inbound,
             outbound,
-            initiator: self.initiator,
-            cipher: self.c.cipher,
-            keymat,
-            tsi: self.c.tsi.clone(),
-            tsr: self.c.tsr.clone(),
+            iv,
         }));
         Ok(())
     }
-    fn finish_ike(&mut self, p: &[Payload], out: &mut Vec<Action>) -> Result<()> {
+    fn finish_ike(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
         if self.initiator {
             ensure(p.is_empty())?
         } else {
             ensure(one(p, 42)? == [1, 0, 0, 0])?;
-            self.seal(37, vec![], out)?
+            self.seal_payloads(37, std::iter::empty(), out)?
         }
-        self.sa = self.successor.take().ok_or(Error)?;
+        let successor = ResetOnDrop::new(&mut self.successor);
+        let next = successor.value.as_ref().ok_or(Error)?;
+        self.transcript.clear();
+        let mut active = ResetOnDrop::new(&mut self.sa);
+        *active.value = Session::default();
+        active.value.i = next.i;
+        active.value.r = next.r;
+        next.keys
+            .copy_traffic_to(active.value.keys.insert(Keys::default()))?;
+        active.committed = true;
         self.stage = Stage::Ready;
         self.token += 1;
         self.id = 0;
         out.push(Action::Audit(Audit::IkeRotated));
         Ok(())
     }
-    fn installed(&mut self, spi: u32, success: bool, out: &mut Vec<Action>) -> Result<()> {
+    fn installed(&mut self, spi: u32, success: bool, out: &mut Actions) -> Result<()> {
         let Stage::Installing {
             local,
             remote,
+            iv,
             old,
             exchange,
         } = self.stage
@@ -1554,17 +2908,17 @@ impl Peer {
         ensure(local == spi)?;
         if !success {
             out.push(Action::Audit(Audit::InstallFailed));
-            if !self.initiator {
-                self.seal(exchange, vec![notify(43, &[])], out)?
-            }
             if exchange == 35 {
                 if self.initiator {
-                    self.next()?;
-                    self.control(Command::Delete, out)?
+                    self.finish_auth()?;
+                    self.control(Command::Delete, out)?;
                 } else {
-                    self.close(out)
+                    self.reject_auth_child(43, out)?;
                 }
                 return Ok(());
+            }
+            if !self.initiator {
+                self.seal_notify(exchange, 43, out)?
             }
             self.next()?;
             if self.initiator {
@@ -1572,12 +2926,13 @@ impl Peer {
             }
             return Ok(());
         }
-        self.children.push((local, remote));
+        ensure(self.children.len() < self.child_limit)?;
+        self.children.push(InstalledChild { local, remote, iv });
         if let Some(previous) = old
             && !self.initiator
         {
             self.replacement = Some((previous, (local, remote)));
-            out.push(Action::SendPackets(self.flight.clone()));
+            out.cached();
             return self.next();
         }
         self.stage = Stage::Activating {
@@ -1588,7 +2943,7 @@ impl Peer {
         out.push(Action::ActivateChildSa(local));
         Ok(())
     }
-    fn activated(&mut self, spi: u32, success: bool, out: &mut Vec<Action>) -> Result<()> {
+    fn activated(&mut self, spi: u32, success: bool, out: &mut Actions) -> Result<()> {
         let Stage::Activating {
             new: (local, remote),
             old,
@@ -1604,13 +2959,20 @@ impl Peer {
             {
                 self.replacement = Some((previous, (local, remote)));
                 out.push(Action::Audit(Audit::InstallFailed));
-                self.seal(37, vec![notify(43, &[])], out)?;
+                self.seal_notify(37, 43, out)?;
                 return self.next();
             }
+            let iv = self
+                .children
+                .iter()
+                .find(|child| child.local == local)
+                .ok_or(Error)?
+                .iv;
             self.remove_child(local, out);
             self.stage = Stage::Installing {
                 local,
                 remote,
+                iv,
                 old,
                 exchange,
             };
@@ -1620,12 +2982,20 @@ impl Peer {
         if !self.initiator {
             if let Some((previous, _)) = old {
                 self.remove_child(previous, out);
-                self.seal(37, vec![(42, delete_body(previous))], out)?;
+                self.seal_payloads(
+                    37,
+                    [Payload::new(42, &delete_body(previous))].into_iter(),
+                    out,
+                )?;
             } else {
-                out.push(Action::SendPackets(self.flight.clone()))
+                out.cached()
             }
         }
-        self.next()?;
+        if exchange == 35 {
+            self.finish_auth()?;
+        } else {
+            self.next()?;
+        }
         if self.initiator
             && let Some(previous) = old
         {
@@ -1638,7 +3008,7 @@ impl Peer {
         local: u32,
         remote: u32,
         replacement: Option<u32>,
-        out: &mut Vec<Action>,
+        out: &mut Actions,
     ) -> Result<()> {
         self.stage = Stage::RetireChild {
             local,
@@ -1646,9 +3016,9 @@ impl Peer {
             rollback: replacement.is_none(),
             replacement,
         };
-        self.seal(37, vec![(42, delete_body(local))], out)
+        self.seal_payloads(37, [Payload::new(42, &delete_body(local))].into_iter(), out)
     }
-    fn child_delete(&mut self, p: &[Payload], out: &mut Vec<Action>) -> Result<()> {
+    fn child_delete(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
         let body = one(p, 42)?;
         let local = if let Some((old, new)) = self.replacement {
             if body == delete_body(old.1) {
@@ -1667,23 +3037,24 @@ impl Peer {
         } else {
             self.children
                 .iter()
-                .find(|pair| body == delete_body(pair.1))
+                .find(|child| body == delete_body(child.remote))
                 .ok_or(Error)?
-                .0
+                .local
         };
         self.remove_child(local, out);
-        self.seal(37, vec![(42, delete_body(local))], out)?;
+        self.seal_payloads(37, [Payload::new(42, &delete_body(local))].into_iter(), out)?;
         self.next()
     }
 }
-fn delete_body(spi: u32) -> Vec<u8> {
-    [&[3, 4, 0, 1][..], &spi.to_be_bytes()].concat()
+fn delete_body(spi: u32) -> [u8; 8] {
+    let [a, b, c, d] = spi.to_be_bytes();
+    [3, 4, 0, 1, a, b, c, d]
 }
-fn new_spi(ike: bool) -> Result<Vec<u8>> {
+fn new_spi(ike: bool) -> Result<Bytes<8>> {
     if ike {
-        Ok(u64::from_be_bytes(rand()?).max(1).to_be_bytes().to_vec())
+        Bytes::from_slice(&u64::from_be_bytes(rand()?).max(1).to_be_bytes())
     } else {
-        Ok(u32::from_be_bytes(rand()?).max(256).to_be_bytes().to_vec())
+        Bytes::from_slice(&u32::from_be_bytes(rand()?).max(256).to_be_bytes())
     }
 }
 
@@ -1715,14 +3086,49 @@ mod resource_tests {
         }
         let (_, data, _) = f.assemble().unwrap();
         assert_eq!(data.as_ptr(), scratch);
-        assert!(data.into_iter().eq(0..MAX_PARTS as u8));
+        assert!(data.iter().copied().eq(0..MAX_PARTS as u8));
     }
 }
 
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn pending_secret_output_is_reset_on_unwind() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut pending = SharedSecrets::default();
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        pending.push_with(|slot| {
+            slot.inline_output(32)?.fill(0xa5);
+            panic!("fixture interrupted a pending write");
+        })
+    }));
+    assert!(result.is_err());
+    assert!(pending.as_slice().is_empty());
+    assert!(pending.values[0].expose().is_empty());
+}
+
 #[cfg(test)]
-mod kem_cleanup {
+mod peer_tests {
     use super::*;
-    fn fixture(i: bool) -> Peer {
+    #[test]
+    fn interrupted_delivery_restores_empty_queue_and_wipes_staged_key() {
+        let mut peer = fixture(true);
+        let storage = peer.actions.0.as_ptr();
+        let capacity = peer.actions.0.capacity();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut queue = DeliveryQueue::take(&mut peer);
+            queue.out.1.set_inline(&[0xa5; 72]).unwrap();
+            queue.out.push(Action::Closed);
+            panic!("interrupt staged delivery");
+        }));
+        assert!(result.is_err());
+        assert!(peer.actions.0.is_empty());
+        assert_eq!(peer.actions.0.as_ptr(), storage);
+        assert_eq!(peer.actions.0.capacity(), capacity);
+        assert!(peer.actions.1.inline_is_wiped());
+    }
+
+    fn fixture(i: bool) -> Box<PeerState> {
         let ts = wire::encode_selectors(&[wire::Selector {
             protocol: 0,
             start_port: 0,
@@ -1731,7 +3137,7 @@ mod kem_cleanup {
             end: &[255; 4],
         }])
         .unwrap();
-        let c = Config {
+        let c = Box::new(Config {
             provider: Box::new(RustCrypto),
             groups: vec![Group::P384, Group::Kem768],
             prf: Prf::Sha384,
@@ -1746,17 +3152,246 @@ mod kem_cleanup {
             ppk: None,
             cookie_key: Secret::new(&[0; 32]),
             half_open_limit: 1,
-        };
-        let mut p = Peer::new(c, i).unwrap();
+        });
+        let Peer(mut p) = Peer::new(c, i).unwrap();
         p.sa.i = 1;
         p.sa.r = 2;
-        p.sa.ni = vec![1; 32];
-        p.sa.nr = vec![2; 32];
-        p.sa.keys = Some(p.sa.schedule(&p.c).initial(Secret::new(&[7; 48])).unwrap());
+        p.sa.ni = Bytes::from_slice(&[1; 32]).unwrap();
+        p.sa.nr = Bytes::from_slice(&[2; 32]).unwrap();
+        p.sa.keys = Some(p.sa.schedule(&p.c).initial(&Secret::new(&[7; 48])).unwrap());
         p.id = 2;
         p.stage = Stage::Ready;
         p
     }
+    #[test]
+    fn rekey_message_id_exhaustion_closes_without_sending_or_retaining_keys() {
+        for initiator in [false, true] {
+            for ike in [false, true] {
+                let mut peer = fixture(initiator);
+                let mut remote = fixture(!initiator);
+                peer.c.groups = vec![Group::P384, Group::X25519, Group::Kem768];
+                remote.c.groups = peer.c.groups.clone();
+                peer.id = u32::MAX;
+                remote.id = u32::MAX;
+                peer.stage = Stage::Follow(1);
+                peer.pending.ike = ike;
+                peer.pending.link = [1; 16];
+                peer.pending
+                    .secrets
+                    .push_with(|slot| slot.set_inline(&[8; 32]))
+                    .unwrap();
+                peer.private
+                    .insert(Secret::empty())
+                    .set_inline(&[7; 32])
+                    .unwrap();
+                let private = peer.private.as_ref().unwrap().expose();
+                let shared = peer.pending.secrets.as_slice()[0].expose();
+                let slots = [private.as_ptr().addr(), shared.as_ptr().addr()];
+                peer.flight.append(1).unwrap()[0] = 1;
+                peer.staging.append(1).unwrap()[0] = 2;
+                peer.last.push(3);
+                let token = peer.token;
+
+                let mut bodies = Bodies::new();
+                bodies.ke(Group::X25519, &[9; 32]).unwrap();
+                bodies.notify(16441, &[1; 16]).unwrap();
+                remote.seal(44, &bodies, &mut Actions::default()).unwrap();
+                let bytes = remote.flight.view().get(0).unwrap();
+                let event = || Event::Packet {
+                    bytes,
+                    source: "127.0.0.1:500".parse().unwrap(),
+                    half_open: 0,
+                };
+                let actions = peer.handle(event()).unwrap();
+                assert!(matches!(actions.as_slice(), [Action::Closed]));
+                assert_eq!(peer.stage, Stage::Closed);
+                assert_eq!(peer.id, u32::MAX);
+                assert!(peer.private.is_none());
+                assert!(
+                    peer.pending
+                        .secrets
+                        .values
+                        .iter()
+                        .all(Secret::inline_is_wiped)
+                );
+                assert!(peer.flight.bytes.is_empty() && peer.staging.bytes.is_empty());
+                assert!(peer.last.is_empty());
+                assert!(peer.handle(Event::Timer(token)).unwrap().is_empty());
+                assert!(peer.handle(event()).unwrap().is_empty());
+                let command = if ike {
+                    Command::RekeyIke
+                } else {
+                    Command::RekeyChild
+                };
+                assert!(peer.handle(Event::Control(command)).is_err());
+
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::fs::FileExt;
+
+                    let memory = std::fs::File::open("/proc/self/mem").unwrap();
+                    for address in slots {
+                        let mut erased = [0xff; 32];
+                        memory.read_exact_at(&mut erased, address as u64).unwrap();
+                        assert_eq!(erased, [0; 32]);
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                std::hint::black_box(slots);
+                std::hint::black_box(peer);
+            }
+        }
+    }
+
+    #[test]
+    fn rekey_message_id_exhaustion_allows_final_ike_retirement() {
+        let mut initiator = fixture(true);
+        let mut responder = fixture(false);
+        let mut out = Actions::default();
+        for peer in [&mut initiator, &mut responder] {
+            peer.id = u32::MAX;
+            peer.stage = Stage::RetireIke;
+            let mut keys = Keys::default();
+            peer.sa.keys().unwrap().copy_traffic_to(&mut keys).unwrap();
+            peer.successor = Some(Successor { i: 3, r: 4, keys });
+        }
+        initiator
+            .seal_payloads(37, [Payload::new(42, &[1, 0, 0, 0])].into_iter(), &mut out)
+            .unwrap();
+        fn packet(bytes: &[u8]) -> Event<'_> {
+            Event::Packet {
+                bytes,
+                source: "127.0.0.1:500".parse().unwrap(),
+                half_open: 0,
+            }
+        }
+        let response = responder
+            .handle(packet(initiator.flight.view().get(0).unwrap()))
+            .unwrap();
+        let [
+            Action::SendPackets(packets),
+            Action::Audit(Audit::IkeRotated),
+        ] = response.as_slice()
+        else {
+            panic!("expected retirement response and IKE rotation");
+        };
+        let response_header = MessageView::parse(&packets[0]).unwrap().header;
+        assert_eq!(response_header.id, u32::MAX);
+        assert_eq!(
+            (response_header.initiator, response_header.responder),
+            (1, 2)
+        );
+        let actions = initiator.handle(packet(&packets[0])).unwrap();
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::Audit(Audit::IkeRotated)]
+        ));
+        for peer in [&initiator, &responder] {
+            assert!(peer.established());
+            assert_eq!(peer.id, 0);
+            assert_eq!((peer.sa.i, peer.sa.r), (3, 4));
+        }
+    }
+
+    #[test]
+    fn unexpected_final_rekey_link_preserves_private_key() {
+        let mut peer = fixture(true);
+        peer.c.groups = vec![Group::P384, Group::P384, Group::P384];
+        peer.stage = Stage::Follow(2);
+        peer.private = Some(Secret::random(48).unwrap());
+        let before = peer.private.as_ref().unwrap().expose().to_vec();
+        let mut bodies = Bodies::new();
+        bodies.ke(Group::P384, &[0; 96]).unwrap();
+        bodies.notify(16441, &[1]).unwrap();
+        let mut encoded = [0; 256];
+        let length = wire::encode_chain_into(bodies.views(), &mut encoded).unwrap();
+        let response = Payloads::parse(34, &encoded[..length], true).unwrap();
+        let mut actions = Actions::default();
+        assert!(
+            peer.rekey_round(2, response, &mut Bodies::new(), &mut actions)
+                .is_err()
+        );
+        assert_eq!(peer.private.as_ref().unwrap().expose(), before);
+        assert!(peer.pending.secrets.as_slice().is_empty());
+        assert!(actions.0.is_empty());
+    }
+    #[test]
+    fn failed_ike_rekey_discards_derived_successor() {
+        let mut peer = fixture(true);
+        peer.pending.ike = true;
+        peer.pending.local = Bytes::from_slice(&3u64.to_be_bytes()).unwrap();
+        peer.pending.remote = Bytes::from_slice(&4u64.to_be_bytes()).unwrap();
+        peer.pending.ni = peer.sa.ni;
+        peer.pending.nr = peer.sa.nr;
+        peer.pending
+            .secrets
+            .push_with(|slot| slot.set_inline(&[8; 32]))
+            .unwrap();
+        let old_d = Secret::new(peer.sa.keys().unwrap().d.expose());
+
+        // Force the retirement packet to fail after deriving the next keys.
+        peer.sa.iv = u64::MAX;
+        assert!(peer.complete(&mut Actions::default()).is_err());
+        assert!(peer.successor.is_none());
+        assert!(peer.pending.secrets.as_slice().is_empty());
+        assert_eq!(peer.sa.keys().unwrap().d.expose(), old_d.expose());
+    }
+
+    #[test]
+    fn auth_keys_retire_and_stay_empty_across_ike_rekey() {
+        for prf in [Prf::Sha384, Prf::Sha512] {
+            let mut peer = fixture(true);
+            peer.c.prf = prf;
+            let mut initial = Keys::default();
+            peer.sa
+                .schedule(&peer.c)
+                .initial_into(&Secret::new(&[7; 48]), &mut initial)
+                .unwrap();
+            initial
+                .copy_to(peer.sa.keys.insert(Keys::default()))
+                .unwrap();
+            let keys = peer.sa.keys().unwrap();
+            assert!(!keys.pi.expose().is_empty() && !keys.pr.expose().is_empty());
+            let old_d = Secret::new(keys.d.expose());
+            peer.stage = Stage::Auth;
+            peer.finish_auth().unwrap();
+            let keys = peer.sa.keys().unwrap();
+            assert!(keys.pi.inline_is_wiped() && keys.pr.inline_is_wiped());
+            assert_eq!(keys.d.expose(), old_d.expose());
+
+            peer.pending.ike = true;
+            peer.pending.local = Bytes::from_slice(&3u64.to_be_bytes()).unwrap();
+            peer.pending.remote = Bytes::from_slice(&4u64.to_be_bytes()).unwrap();
+            peer.pending.ni = peer.sa.ni;
+            peer.pending.nr = peer.sa.nr;
+            peer.pending
+                .secrets
+                .push_with(|slot| slot.set_inline(&[8; 32]))
+                .unwrap();
+            let mut out = Actions::default();
+            peer.complete(&mut out).unwrap();
+            let next = peer.successor.as_ref().unwrap();
+            assert!(next.keys.pi.inline_is_wiped() && next.keys.pr.inline_is_wiped());
+
+            let schedule = Schedule {
+                spi_i: 3,
+                spi_r: 4,
+                ..peer.sa.schedule(&peer.c)
+            };
+            let mut inputs = KexInputs::new(1).unwrap();
+            inputs.slot(0).unwrap().set_inline(&[8; 32]).unwrap();
+            let expected = schedule.rekey(prf, &old_d, inputs).unwrap();
+            assert!(!expected.pi.expose().is_empty() && !expected.pr.expose().is_empty());
+            peer.finish_ike(Payloads::parse(0, &[], true).unwrap(), &mut out)
+                .unwrap();
+            let keys = peer.sa.keys().unwrap();
+            assert!(keys.pi.inline_is_wiped() && keys.pr.inline_is_wiped());
+            assert_eq!(keys.d.expose(), expected.d.expose());
+            assert_eq!(keys.ei.expose(), expected.ei.expose());
+            assert_eq!(keys.er.expose(), expected.er.expose());
+        }
+    }
+
     #[test]
     fn malformed_ciphertext_stops_and_deletes() {
         for (stage, x) in [
@@ -1766,18 +3401,25 @@ mod kem_cleanup {
         ] {
             let mut a = fixture(true);
             let mut b = fixture(false);
-            b.use_tcp();
+            b.tcp = true;
             if x == 36 {
                 a.c.groups = vec![Group::Kem768]
             }
             a.stage = stage;
             a.private = Some(Secret::random(64).unwrap());
-            a.pending.secrets.push(Secret::random(32).unwrap());
-            let mut response = vec![];
-            b.seal(x, vec![ke(Group::Kem768, vec![1; 1184])], &mut response)
+            a.pending
+                .secrets
+                .push_with(|slot| {
+                    *slot = Secret::new(&[7; 32]);
+                    Ok(())
+                })
                 .unwrap();
-            let out = a.handle(packet(&b.flight[0])).unwrap();
-            assert!(a.private.is_none() && a.pending.secrets.is_empty());
+            let mut response = Actions::default();
+            let mut bodies = Bodies::new();
+            bodies.ke(Group::Kem768, &[1; 1184]).unwrap();
+            b.seal(x, &bodies, &mut response).unwrap();
+            let out = a.handle(packet(b.flight.view().get(0).unwrap())).unwrap();
+            assert!(a.private.is_none() && a.pending.secrets.as_slice().is_empty());
             assert!(matches!(out[0], Action::Audit(Audit::InvalidKem)));
             assert!(!out.iter().any(|v| matches!(v, Action::InstallChildSa(_))));
             if x == 43 {
@@ -1786,12 +3428,27 @@ mod kem_cleanup {
                 continue;
             }
             b.next().unwrap();
-            assert_eq!(a.flight[0][18], 37);
-            b.handle(packet(&a.flight[0])).unwrap();
-            a.handle(packet(&b.flight[0])).unwrap();
+            assert_eq!(a.flight.view().get(0).unwrap()[18], 37);
+            b.handle(packet(a.flight.view().get(0).unwrap())).unwrap();
+            a.handle(packet(b.flight.view().get(0).unwrap())).unwrap();
             assert!(a.sa.keys.is_none() && b.sa.keys.is_none())
         }
     }
+    #[test]
+    fn authenticated_child_error_ignores_protocol_when_spi_is_absent() {
+        let mut peer = fixture(true);
+        peer.stage = Stage::Auth;
+        let mut out = Actions::default();
+        let body = [0, 0, 0, 8, 3, 0, 0, 14];
+        let payloads = Payloads::parse(41, &body, true).unwrap();
+        peer.auth_child(payloads, &mut out).unwrap();
+        assert!(peer.established());
+        assert!(matches!(
+            out.0.as_slice(),
+            [Queued::Control(Action::Audit(Audit::ChildRejected(14)))]
+        ));
+    }
+
     fn packet(bytes: &[u8]) -> Event<'_> {
         Event::Packet {
             bytes,

@@ -1,0 +1,1 @@
+Linux localhost.localdomain 7.2.7-200.fc44.aarch64 #1 SMP PREEMPT_DYNAMIC Mon Sep 21 18:21:52 UTC 2026 aarch64 GNU/Linux

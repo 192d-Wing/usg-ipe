@@ -1,0 +1,23 @@
+# Delivery queue recovery after unwind
+
+The IKE owner fixed E1b-INBOUND-ACTION-QUEUE (medium) in ff3d0984cf5f3efc3d11a312a1ede47815d67dd9. The final measurement revision is e46c684ccc74e3e53dcac6b676d1fe08a0eba437, tree 2289cfd06e76b685eb0b125754619b12cb70b74f. Codex implemented the change on the source from the previous inbound AEAD review. The CI branch uses a branch-specific dispatch guard. [Previous finding](e1b-inbound-rekey-aead-open.md) · [Native run](https://github.com/1456055067/usg-ipe/actions/runs/52856617707)
+
+Previously a caught unwind during dispatch dropped the reserved queue. An authentic retry then allocated to deliver its actions. DeliveryQueue now owns the queue temporarily and borrows the peer exclusively. On success, error, or synchronous unwind, Drop discards remaining entries, zeroizes the staged KEYMAT owner, and restores the queue storage. Installed SAs keep the keys required for ongoing traffic. The existing callback acknowledgement and idempotent deletion contracts still apply to actions already delivered.
+
+| Check | Evidence |
+|---|---|
+| Queue storage and staged key | A release unit test stages a 72-byte synthetic key and a control action, interrupts the guard and checks the original vector pointer and capacity, empty action list, zero key length and all inline key bytes. |
+| Inbound retry | The linked host exercises AES-256-GCM and ChaCha20-Poly1305 during both Child and IKE rekey. The interrupted attempt emits no action. The authentic retry emits one packet and one timer under the allocation counter. Between attempts the fixture passes ESP traffic in both directions and checks the original outbound SPI. |
+| Local gates | cargo fmt --all --check, cargo clippy --locked --offline --all-targets -- -D warnings, and RUSTFLAGS=-Dwarnings cargo test --locked --offline --release passed. 88 tests passed and one optional stack test was ignored. |
+
+This check addresses the initial review's T1 allocation requirement and the E1 staged-key lifetime. It supplies engineering evidence for SP 800-53 Rev. 5 SC-12 and SA-11 and the Power of Ten allocation check. The counter covers the retry. The unit test directly examines the queue owner, while the native inbound debugger samples distinct AEAD owners and bounded stack and register state. It does not exhaustively establish erasure of every machine copy. [Initial review](secure-engineering-v3.md)
+
+The independent reviewer found the host allocator could miss allocations inside the dynamic library. The final debugger also monitors libc malloc, calloc, realloc, aligned_alloc, posix_memalign and memalign across the linked process. Before each measured retry, the fixture constructs a heap-backed synthetic Secret through the library and requires the debugger to observe an allocation. The measured interval begins after that control and ends after packet and timer delivery.
+
+The first native measurement stopped when GDB parsed a libc address as a Rust expression. The final verifier selects the C expression parser for symbol lookup. On ARM64, all four positive controls counted one allocation and all four retries counted zero. The independent reviewer verified all 33 manifest entries, host build ID/debug-link CRC 79fc4df2d9d5667085ac4b065d1289b2/32625d84, provider 11b6a47892b715c957388e64d4245d40/6f31d15d, the compiled guard cleanup and pinned runtime erasure result.
+
+## Independent decision
+
+**Scoped PASS for E1b-INBOUND-ACTION-QUEUE on 2026-12-30. Release HOLD pending provider-wide E1b.** Read-only automated reviewer queue_review independently verified the final native artifacts and the linked verifier. The reviewer also ran formatting, locked Clippy and release tests on the identical Rust sources. CI used the Rust 1.100.0 production profile with matching host and provider symbols. The initial verifier failure and the unmeasured intermediate run were excluded from sign-off.
+
+Both native x86 executions counted one allocation for each control and zero for each retry. The separate AVX-512 run on Intel Xeon Platinum 8573C verified CPU and OS vector state and reused the hashed x86 package. The reviewer verified the 33 x86 manifest entries, four runtime identities, host build ID/CRC 4f820d11c1cecd196b1cab1473ed0a17/5b3a807a, provider 7df88fb67e720bb4efac715405a25b59/f21a9de6, and AVX execution log SHA-256 67010ba70bd84c7bb181347f136a28b7402b8b35f79d07f74100adb055709512. At x86 offset 0x8d610 the compiled guard clears the action length and wipes the inline key bytes and length before swapping the queue back. The review covers initiator retry of an authenticated CREATE_CHILD_SA response after a synchronous inbound provider unwind.

@@ -1,0 +1,15 @@
+netns=net:[4026531833]
+child_install=1 iv=implicit spi=3322196663
+audit ChildActivated
+esp_to_tun=1 inner_bytes=84 esp_bytes=112 iv_octets=0
+tun_to_esp=1 inner_bytes=84 esp_bytes=112 iv_octets=0
+child_install=2 iv=implicit spi=819213838
+audit ChildActivated
+child_delete spi=3322196663
+esp_to_tun=2 inner_bytes=84 esp_bytes=112 iv_octets=0
+tun_to_esp=2 inner_bytes=84 esp_bytes=112 iv_octets=0
+audit IkeRotated
+esp_to_tun=3 inner_bytes=84 esp_bytes=112 iv_octets=0
+tun_to_esp=3 inner_bytes=84 esp_bytes=112 iv_octets=0
+child_delete spi=819213838
+two_vm_routed_responder_pass

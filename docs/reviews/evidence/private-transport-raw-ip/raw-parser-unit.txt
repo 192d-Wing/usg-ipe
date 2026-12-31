@@ -1,0 +1,8 @@
+    Finished `release` profile [optimized] target(s) in 0.23s
+     Running unittests examples/ike_two_node.rs (/work/target/release/build/usg-ipe/a4aee566cb4dbea7/out/ike_two_node-a4aee566cb4dbea7)
+
+running 1 test
+test raw_tests::raw_esp_ipv4_rejects_truncated_misdirected_and_fragmented_packets ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

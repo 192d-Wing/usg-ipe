@@ -81,15 +81,15 @@ fn schedule() {
         spi_i: 3,
         spi_r: 4,
     };
-    let k = s.initial(Secret::new(&[5; 48])).unwrap();
-    let k = s.stir(k, Secret::new(&[6; 32])).unwrap();
+    let k = s.initial(&Secret::new(&[5; 48])).unwrap();
+    let mut k = s.stir(&k, &Secret::new(&[6; 32])).unwrap();
     assert_eq!(
         hex::encode(k.d.expose()),
         "69f8e7ede0caad9ad686a95e7036d3c33caf722ffa738b258458431b726bac1165eb023fce66ac10c40515fdf417346c"
     );
-    let k = s.mix_ppk(k, &Secret::new(&[7; 32])).unwrap();
+    s.mix_ppk(&mut k, &Secret::new(&[7; 32])).unwrap();
     assert_eq!(
-        hex::encode(s.child(&k.d, vec![]).unwrap().expose()),
+        hex::encode(s.child(&k.d, KexInputs::new(0).unwrap()).unwrap().expose()),
         "5a82439eb0ecf3c4f19c19ab3bd9e048802e01e6150f38043a2020495422931d0e9190e9ad8f6eae6aaefae6dce501ad3db41a33e41b19c081294b6a5b1e620f557419e5966988cd"
     );
 }
@@ -120,6 +120,24 @@ fn transcript_adjusts_both_lengths_and_chains_directions() {
         a[31] = 33;
         let mut r = a;
         r[19] = 32;
+        if mid == 2 {
+            assert!(
+                transcript
+                    .record(
+                        &s,
+                        &keys,
+                        Intermediate {
+                            aad: &a,
+                            plaintext: &[0, 0, 0, 4]
+                        },
+                        Intermediate {
+                            aad: &a,
+                            plaintext: &[0, 0, 0, 5, 1]
+                        },
+                    )
+                    .is_err()
+            );
+        }
         transcript
             .record(
                 &s,
@@ -135,11 +153,14 @@ fn transcript_adjusts_both_lengths_and_chains_directions() {
             )
             .unwrap();
         if mid == 2 {
-            let signed = transcript.signed(&s, &keys, true, b"INIT", b"ID", 3);
+            assert_eq!(size_of::<IntAuth>(), size_of::<usize>());
+            let moved = Box::new(std::hint::black_box(transcript));
+            let signed = moved.signed(&s, &keys, true, b"INIT", b"ID", 3).unwrap();
             assert_eq!(
                 hex::encode(signed.expose()),
                 "494e49540202020202020202020202020202020202020202020202020202020202020202de19d17706860e2749497d0d62bff262a47ce5c08956763325f441a0a1077d3155eb8b656274223b152ff369d1ca5f1acfa076af2e30b33ee38f8e7d6aab4c13012dee632b1acc704804bec2dd06e224bc40bea363a7d6c8161fb66969490cf1727dda1c0bd70a773f74ec0547e8fe27fa61993be0386f2af29a9e4a89a62e51023b4ed96e4099ca727a5fa97990b36500000003"
             );
+            transcript = *moved;
         }
     }
 }

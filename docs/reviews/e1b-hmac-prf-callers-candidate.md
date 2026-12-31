@@ -1,0 +1,39 @@
+# E1b HMAC and PRF+ caller audit
+
+**Release HOLD.** Baseline `c62809fc04d1c4443b8c12bad3a7900da1207eb0`, tree `382537dd03d94f3483f370547499ad0c5acd876a`. The CI follow-up `02131ee744a41fa6fabd98e89e52296e2920a5d2`, tree `ca8399bc19a60b26bcff61e68797f167cc3c726e`, adds the existing linked PPK fixture to three Linux jobs. Production sources and dependency lock are identical. Targets are ARM64 and x86-64 Linux, with qualified AVX-512 execution of the x86-64 package. Build profile `production`, Rust 1.100.0, LLVM 23.1.5, `RUSTFLAGS=-Dwarnings`. Codex prepared the workflow change. Independent read-only automated reviewer `prf_review` examines the artifacts.
+
+| Boundary | Ownership and evidence |
+| --- | --- |
+| `RustCrypto::prf_into`, `prf_parts_into` and checkpoint entry | Borrowed key and message slices feed the original scoped HMAC owner. Long keys use an owned normalization digest. The output belongs to the caller. Linked RFC 4231 cases compare full short- and long-key tags for both widths. The typed stream interruption checks that the caller tag remains zero. |
+| `Schedule::initial` and `stir` | Initial derivation joins nonces in a guarded buffer. Both paths keep SKEYSEED in a local `Secret` before expanding into guarded key material. Native rejection and interruption fixtures check SKEYSEED widths and IKE rollback for SA_INIT and IKE_INTERMEDIATE. |
+| `Schedule::mix_ppk` | The external caller lends its `Keys` owner. Three PRF+ expansions update SK_d, SK_pi and SK_pr. The failure guard clears the owner. The linked fixture compares expected bytes and checks empty PPK, malformed provider output on the second expansion, and a caught unwind there. |
+| `Schedule::expand`, `keys_into`, `child` and `rekey` | PRF+ alternates guarded digest slots. The IKE key split uses guarded scratch and the Child path guards partially written output. Linked tests compare all expected output bytes, including both old/new width orders. Native rekey probes cover original output slots, sampled stack and registers at selected rejection and unwind boundaries. |
+
+## Verification and disposition
+
+| Gate | Evidence |
+| --- | --- |
+| Local build and PRF KATs | PASS on `c62809f`. `cargo fmt --all --check`, `cargo clippy --locked --offline --all-targets -- -D warnings` and `RUSTFLAGS=-Dwarnings cargo test --locked --offline --release` passed, including ACVP HMAC and allocation-free negotiation and rekeys. One optional stack budget test was ignored. ACVP assertions compare the expected tag length against the output prefix and assert the full algorithm output width. |
+| Native baseline | PASS for observed cases in [52877676079](https://github.com/1456055067/usg-ipe/actions/runs/52877676079). ARM64 and x86-64 release logs pass `acvp_hmac`. ARM64 and qualified AVX-512 linked runs pass short/long HMAC, both PRF+ widths and both rekey known answers. The rekey debugger fixtures also exercise selected original-owner, stack and register erasure across failure paths. |
+| Native PPK follow-up | PASS on ARM64 job `163729609391`, x86-64 job `163729609921` and AVX-512 job `163732749270`. The first AVX-512 job failed CPU/OS admission before the fixtures. The retry reused the verified x86-64 package and passed on AMD EPYC 9V74. Both PPK widths passed full expected output, empty/short output rejection and caught unwind checks. The AVX-512 run also passed the 16 rekey fault boundaries and the existing transitive unwind fixture. Push-only attestation was skipped. [CI 52887017762](https://github.com/1456055067/usg-ipe/actions/runs/52887017762) |
+| Independent E1b review | Scoped PASS from `prf_review` for final `02131ee` HMAC-SHA-384/512 and PRF+ initial, stir, PPK, Child and IKE rekey paths on return, tested rejection and applicable synchronous Rust unwind. No in-scope spill was confirmed. |
+
+**E1b-PRF-CALLER-COVERAGE.** The reconciliation identified missing candidate-specific evidence for the public HMAC and key-schedule paths. The crypto and CI owners address it by matching native code and unwind tables, rerunning the existing direct and fault fixtures, and obtaining separate review. This is an assurance gap. The baseline inspection did not identify an in-scope spill to remediate.
+
+## Exact baseline ELF inspection
+
+Both baseline packages passed all 35 manifest entries. The independent reviewer paired the ARM64 provider and debug ELF by build ID `7b21a4495019fee8d0848a5d8cb373c3` and debug-link CRC `a615dc3c`, and the x86-64 pair by `98e3b01eadab966756df07b1cc492bfd` and `2304d5f8`.
+
+The reviewer also verified every manifest entry in `02131ee` and compared all file-backed sections loaded into memory by virtual address and bytes. Only the build-ID notes changed in the provider and reference host, and the standalone provider consumer matched throughout. The final provider build ID and debug-link CRC are `42255f91fff83ffc1dc3429b045e6db6` and `6b06c86a` on ARM64, and `16e1519647a86618740d34eb7636ee0a` and `96f9ea23` on x86-64. The corresponding host pairs are `32fb50ded0851bd531ac6b214adb0982` and `eaacdc41`, and `c2011c79e57dbc1d03a5a1cb8cc65b25` and `50576b3b`.
+
+| Scope | ARM64 instruction witnesses | x86-64 instruction witnesses |
+| --- | --- | --- |
+| HMAC exit and PRF+ slots | HMAC normal and unwind clears `0x7fe80` and `0x7fe8c`. PRF+ clears at `0x69c30` on return, `0x69ca0` on rejection, and `0x69cec` after both unwind owner drops. | HMAC checkpoint unwind landing `0xae5c1`. PRF+ original unwind drops `0xc5036` and `0xc5043` precede linked register cleanup. |
+| Seed and partial output | Initial, stir and rekey seed drops `0x68c84`, `0x6a260`, `0x689e0`. Child partial output drop `0x687c8`. Key split wipes 264 bytes at `0x6a04c`–`0x6a060` on unwind. | Initial, stir and rekey seed drops `0xc2fe9`, `0xc5d71`, `0xc2b65`. Child partial output drop `0xc27b1`. Key split wipes 264 bytes at `0xc5968`–`0xc599c` on unwind. |
+| PPK | Original scratch clears at `0x69274`, `0x692ec` and `0x69370`. Unwind landing `0x693c4`. | Original scratch clears at `0xc3949`, `0xc3b57` and `0xc3bd6`. Unwind landing `0xc3d87`. |
+
+The reviewer traced HMAC input staging in both widths to the stackless `block_buffer::copy_secret_leaf` on both targets. ARM64 `0xdc4c0` clears its byte register. x86-64 `0x13b0f4` uses `rep movsb` with scalar cleanup. The standalone PRF+ output copy uses the separate scrubbing copy routine. The x86-64 PRF+ and HMAC exits reach the linked register clear routine at `0xe7b90`, which selects the full AVX-512 cleanup on qualified hosts.
+
+No new spill was confirmed in these reviewed baseline windows. The debugger's runtime checks sample named owners, stack ranges and register boundaries. Where runtime fixtures do not interrupt a nested frame directly, the reviewer traced synchronous exception landings in the linked code. Distinct runtime builds, asynchronous context capture and exhaustive transformed-copy detection remain outside this scope.
+
+The traceability basis is RFC 4231 HMAC test vectors, RFC 7296 sections 2.13–2.18 for PRF+ and key derivation, RFC 9370 for additional key exchange derivation, and RFC 8784 for PPK mixing. The original E1 requirement calls for key ownership and destruction evidence on failure. SC-12 maps to erasure, SC-13 to known answers, SA-11 to independent inspection and testing, and SR-4 to exact ELF pairing. Power of Ten screening covers bounded counter and buffer sizes, scoped secret owners, checked results, compiled cleanup and warning-free builds. The scope is the built-in provider and native CI reference host. [RFC 4231](https://www.rfc-editor.org/rfc/rfc4231.html) · [RFC 7296](https://www.rfc-editor.org/rfc/rfc7296.html#section-2.13) · [RFC 9370](https://www.rfc-editor.org/rfc/rfc9370.html) · [RFC 8784](https://www.rfc-editor.org/rfc/rfc8784.html) · [Initial review](secure-engineering-v3.md)

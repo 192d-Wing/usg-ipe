@@ -1,0 +1,13 @@
+source_head=7fb3bf13e9c86d58fff3e48295762c1e804e34fc
+source_tree=5fc41c8dcc58dfe4e5eed06744b18b0d7ceae0aa
+source_worktree_dirty=yes
+protocol_source_sha256=a2b1ec469d9bb37432f0a1d431aa452212d3b0308bec8fb0df11235d7b5a8c97
+host_source_sha256=b1a441ebe0a1ffaab6880d15b23111d0ccaf79e129c03cc690bca8428251ec70
+runner_source_sha256=c05df8501b961c559a6863201c249ad986645893fa1064435609c57120a07e87
+binary_sha256=093018e7623340f3e828684bc90629bbc64475a45c9b9075d7c609da855ad7d4
+binary_file=/private/tmp/ipe-private-release-mixed-tcp/ike_two_node-linux-arm64.elf: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, BuildID[sha1]=c717b4481dbc4ba7d4a8aa73a992186dc8b9942d, not stripped
+rust_image=sha256:e65fcdb83de760cfe701408c6f2d31e05dca6f089b9f84110e558baff0ee89c5
+node_image=sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a
+isolation=two Linux containers with separate network namespaces on one Podman VM
+mode=run-separate-tcp-hybrid
+responder_mode=run-separate-udp

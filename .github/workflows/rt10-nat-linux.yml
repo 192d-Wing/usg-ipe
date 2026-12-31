@@ -1,0 +1,65 @@
+name: RT10 native Linux NAT
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nat-x86-64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.101.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare native Linux runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ARCH" = X64
+          test "$(uname -sm)" = 'Linux x86_64'
+          rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt
+          if ! command -v nft >/dev/null || ! command -v ip >/dev/null || ! command -v ping >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends nftables iproute2 iputils-ping
+          fi
+          sudo mkdir -p /private/tmp
+          sudo chmod 1777 /private/tmp
+      - name: Build and test the exact source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo fmt --all -- --check
+          cargo clippy --locked --offline --all-targets -- -D warnings
+          RUSTFLAGS=-Dwarnings cargo test --locked --offline --release -q
+          cargo build --locked --offline --release --example ike_two_node
+          evidence="$RUNNER_TEMP/rt10-nat"
+          mkdir -p "$evidence"
+          cp target/release/examples/ike_two_node "$evidence/ike_two_node-linux-x86_64.elf"
+          git rev-parse HEAD > "$evidence/source-commit.txt"
+          sha256sum examples/ike_two_node.rs ci/two-node-nat-vm.sh src/ike_fsm.rs src/esp_dataplane.rs Cargo.lock "$evidence/ike_two_node-linux-x86_64.elf" > "$evidence/SHA256SUMS"
+          rustc -vV > "$evidence/compiler.txt"
+          file "$evidence/ike_two_node-linux-x86_64.elf" > "$evidence/elf-file.txt"
+      - name: Exercise keepalive, expiry, and multiple Child SAs
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/rt10-nat"
+          binary="$evidence/ike_two_node-linux-x86_64.elf"
+          bash ci/two-node-nat-vm.sh "$evidence/control" "$binary" run-separate-nat
+          bash ci/two-node-nat-vm.sh "$evidence/expiry" "$binary" run-separate-nat-expiry
+          bash ci/two-node-nat-vm.sh "$evidence/multi" "$binary" run-separate-nat-multi
+          sha256sum --check "$evidence/SHA256SUMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: rt10-nat-x86-64
+          path: ${{ runner.temp }}/rt10-nat/
+          if-no-files-found: warn
+          retention-days: 14

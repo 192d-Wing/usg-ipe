@@ -1,0 +1,21 @@
+netns=net:[4026531833]
+child_install=1 iv=implicit spi=4182535259
+audit ChildActivated
+routed_ping_started phase=1
+tun_to_esp=1 inner_bytes=84 esp_bytes=112 iv_octets=0
+esp_to_tun=1 inner_bytes=84 esp_bytes=112 iv_octets=0
+routed_ping_pass phase=1
+child_install=2 iv=implicit spi=1171779203
+audit ChildActivated
+routed_ping_started phase=2
+child_delete spi=4182535259
+tun_to_esp=2 inner_bytes=84 esp_bytes=112 iv_octets=0
+esp_to_tun=2 inner_bytes=84 esp_bytes=112 iv_octets=0
+routed_ping_pass phase=2
+audit IkeRotated
+ike_rekey old=(4667546484460515423, 14456114673046089062) new=(11788328484908229929, 13841033373358399037)
+routed_ping_started phase=3
+tun_to_esp=3 inner_bytes=84 esp_bytes=112 iv_octets=0
+esp_to_tun=3 inner_bytes=84 esp_bytes=112 iv_octets=0
+routed_ping_pass phase=3
+two_vm_routed_implicit_iv_pass

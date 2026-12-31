@@ -1,0 +1,26 @@
+netns=net:[4026534339]
+ike_tcp_connected
+init_transport=tcp
+child_install=1 iv=implicit spi=1477567149
+audit ChildActivated
+esp_transport=tcp
+esp_transport=tcp
+esp_transport=tcp
+esp_request marker=1 bytes=60 iv_octets=0
+esp_echo marker=1 bytes=60 iv_octets=0
+child_install=2 iv=implicit spi=3051172082
+audit ChildActivated
+esp_transport=tcp
+esp_transport=tcp
+esp_transport=tcp
+esp_request marker=2 bytes=60 iv_octets=0
+child_delete spi=1477567149
+esp_echo marker=2 bytes=60 iv_octets=0
+audit IkeRotated
+ike_rekey old=(9382676972996101054, 15933068768279932715) new=(16203417333940982760, 6099353531839393713)
+esp_transport=tcp
+esp_transport=tcp
+esp_transport=tcp
+esp_request marker=3 bytes=60 iv_octets=0
+esp_echo marker=3 bytes=60 iv_octets=0
+two_node_private_transport_pass

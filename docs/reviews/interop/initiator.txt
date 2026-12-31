@@ -1,0 +1,18 @@
+tx exchange=34 id=0 flags=0x08 transform=1/20 transform=2/6 transform=4/20 transform=6/37 payload=34 payload=40 notify=16431 notify=16430 notify=16388 notify=16389 notify=16438
+rx exchange=34 id=0 flags=0x20 transform=1/20 transform=2/6 transform=4/20 transform=6/37 payload=34 payload=40 notify=16388 notify=16389 notify=16430 notify=16431 notify=16418 notify=16438 notify=16404
+tx exchange=43 id=1 flags=0x08 SKF=1/2
+tx exchange=43 id=1 flags=0x08 SKF=2/2
+rx exchange=43 id=1 flags=0x20 SKF=1/2
+rx exchange=43 id=1 flags=0x20 SKF=2/2
+tx exchange=35 id=2 flags=0x08 SKF=1/5
+tx exchange=35 id=2 flags=0x08 SKF=2/5
+tx exchange=35 id=2 flags=0x08 SKF=3/5
+tx exchange=35 id=2 flags=0x08 SKF=4/5
+tx exchange=35 id=2 flags=0x08 SKF=5/5
+rx exchange=35 id=2 flags=0x20 SKF=1/4
+rx exchange=35 id=2 flags=0x20 SKF=2/4
+rx exchange=35 id=2 flags=0x20 SKF=3/4
+rx exchange=35 id=2 flags=0x20 SKF=4/4
+pinned responder ML-DSA-87 verified=true
+audit AuthenticationFailed
+Error: "IKE SA closed before test completion"

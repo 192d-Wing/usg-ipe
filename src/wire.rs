@@ -61,6 +61,27 @@ pub struct Message<'a> {
     pub payloads: Vec<Payload<'a>>,
 }
 impl<'a> Message<'a> {
+    pub fn parse(b: &'a [u8]) -> Result<Self> {
+        let view = MessageView::parse(b)?;
+        Ok(Self {
+            header: view.header,
+            payloads: view.payloads.iter().collect(),
+        })
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let payloads = self.payloads.iter().copied();
+        let mut bytes = vec![0; message_len(payloads.clone())?];
+        encode_into(self.header, payloads, &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+/// Validated IKE message and payload chain borrowing the input.
+pub struct MessageView<'a> {
+    pub header: Header,
+    pub payloads: Payloads<'a>,
+}
+impl<'a> MessageView<'a> {
     pub fn parse(mut b: &'a [u8]) -> Result<Self> {
         let total = b.len();
         require(total <= 65535)?;
@@ -72,7 +93,6 @@ impl<'a> Message<'a> {
         }
         let id = u32::from_be_bytes(read(&mut b)?);
         require(u32::from_be_bytes(read(&mut b)?) as usize == total)?;
-        require(initiator != 0 && matches!(exchange, 34..=37 | 43 | 44))?;
         let header = Header {
             initiator,
             responder,
@@ -80,65 +100,163 @@ impl<'a> Message<'a> {
             flags,
             id,
         };
-        let payloads = parse_chain(first, b, false)?;
-        Ok(Self { header, payloads })
-    }
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let h = self.header;
-        let mut v = Vec::from(h.initiator.to_be_bytes());
-        v.extend(h.responder.to_be_bytes());
-        v.extend([
-            self.payloads.first().map_or(0, |p| p.kind),
-            0x20,
-            h.exchange,
-            h.flags & 0x38,
-        ]);
-        v.extend(h.id.to_be_bytes());
-        v.extend([0; 4]);
-        append_chain(&mut v, &self.payloads)?;
-        let n = u32::try_from(v.len()).map_err(|_| InvalidSyntax)?;
-        v[24..28].copy_from_slice(&n.to_be_bytes());
-        Message::parse(&v)?;
-        Ok(v)
+        check_header(header)?;
+        Ok(Self {
+            header,
+            payloads: Payloads::parse(first, b, false)?,
+        })
     }
 }
-pub fn parse_chain(mut kind: u8, mut b: &[u8], inside: bool) -> Result<Vec<Payload<'_>>> {
-    let mut out = vec![];
-    while kind != 0 {
-        let [next, flags] = read(&mut b)?;
-        let len = word(&mut b)?.checked_sub(4).ok_or(InvalidSyntax)?;
-        let body = take(&mut b, len as usize)?;
-        let encrypted = matches!(kind, 46 | 53);
-        if encrypted {
-            require(!inside && b.is_empty())?
+
+#[derive(Clone, Copy)]
+pub struct Payloads<'a> {
+    first: u8,
+    bytes: &'a [u8],
+    count: usize,
+}
+impl<'a> Payloads<'a> {
+    pub fn parse(first: u8, bytes: &'a [u8], inside: bool) -> Result<Self> {
+        let mut b = bytes;
+        let mut kind = first;
+        let mut count = 0;
+        while kind != 0 {
+            let (payload, next) = read_payload(kind, &mut b, inside)?;
+            validate(payload)?;
+            count += 1;
+            kind = next;
         }
-        let p = Payload {
-            kind,
-            critical: flags & 128 != 0,
-            body,
-            inner: if encrypted { next } else { 0 },
-        };
-        validate(p)?;
-        out.push(p);
-        kind = if encrypted { 0 } else { next };
+        require(b.is_empty())?;
+        Ok(Self {
+            first,
+            bytes,
+            count,
+        })
     }
-    require(b.is_empty())?;
-    Ok(out)
+    pub fn iter(self) -> impl Iterator<Item = Payload<'a>> {
+        let Self {
+            first: mut kind,
+            bytes: mut b,
+            ..
+        } = self;
+        std::iter::from_fn(move || {
+            if kind == 0 {
+                return None;
+            }
+            let (payload, next) = read_payload(kind, &mut b, false).ok()?;
+            kind = next;
+            Some(payload)
+        })
+    }
+    pub fn len(self) -> usize {
+        self.count
+    }
+    pub fn is_empty(self) -> bool {
+        self.count == 0
+    }
+    pub fn first(self) -> Option<Payload<'a>> {
+        self.iter().next()
+    }
 }
-pub fn append_chain(out: &mut Vec<u8>, ps: &[Payload]) -> Result<()> {
-    for (i, p) in ps.iter().enumerate() {
-        let enc = matches!(p.kind, 46 | 53);
-        require(p.kind != 0 && if enc { i + 1 == ps.len() } else { p.inner == 0 })?;
-        validate(*p)?;
-        let next = if enc {
+fn read_payload<'a>(kind: u8, b: &mut &'a [u8], inside: bool) -> Result<(Payload<'a>, u8)> {
+    let [next, flags] = read(b)?;
+    let len = word(b)?.checked_sub(4).ok_or(InvalidSyntax)?;
+    let body = take(b, len as usize)?;
+    let encrypted = matches!(kind, 46 | 53);
+    if encrypted {
+        require(!inside && b.is_empty())?;
+    }
+    let payload = Payload {
+        kind,
+        critical: flags & 128 != 0,
+        body,
+        inner: if encrypted { next } else { 0 },
+    };
+    Ok((payload, if encrypted { 0 } else { next }))
+}
+pub fn parse_chain(kind: u8, b: &[u8], inside: bool) -> Result<Vec<Payload<'_>>> {
+    Ok(Payloads::parse(kind, b, inside)?.iter().collect())
+}
+
+fn check_header(h: Header) -> Result<()> {
+    require(h.initiator != 0 && matches!(h.exchange, 34..=37 | 43 | 44))
+}
+pub(crate) fn write_header(h: Header, first: u8, length: usize, output: &mut [u8]) -> Result<()> {
+    check_header(h)?;
+    require((28..=65535).contains(&length))?;
+    let out = output.get_mut(..28).ok_or(InvalidSyntax)?;
+    out[..8].copy_from_slice(&h.initiator.to_be_bytes());
+    out[8..16].copy_from_slice(&h.responder.to_be_bytes());
+    out[16..20].copy_from_slice(&[first, 0x20, h.exchange, h.flags & 0x38]);
+    out[20..24].copy_from_slice(&h.id.to_be_bytes());
+    out[24..].copy_from_slice(&(length as u32).to_be_bytes());
+    Ok(())
+}
+fn message_len<'a>(ps: impl Iterator<Item = Payload<'a>>) -> Result<usize> {
+    let len = 28 + chain_len(ps)?;
+    require(len <= 65535)?;
+    Ok(len)
+}
+pub(crate) fn chain_len<'a>(mut ps: impl Iterator<Item = Payload<'a>>) -> Result<usize> {
+    ps.try_fold(0_usize, |n, p| {
+        n.checked_add(payload_len(p)?).ok_or(InvalidSyntax)
+    })
+}
+fn payload_len(p: Payload<'_>) -> Result<usize> {
+    let len = p.body.len().checked_add(4).ok_or(InvalidSyntax)?;
+    size(len)?;
+    Ok(len)
+}
+/// Encode a complete message in caller-owned storage.
+pub fn encode_into<'a>(
+    h: Header,
+    ps: impl Iterator<Item = Payload<'a>> + Clone,
+    out: &mut [u8],
+) -> Result<usize> {
+    let length = message_len(ps.clone())?;
+    let first = ps.clone().next().map_or(0, |p| p.kind);
+    let out = out.get_mut(..length).ok_or(InvalidSyntax)?;
+    write_header(h, first, length, out)?;
+    encode_chain_into(ps, &mut out[28..])?;
+    Ok(length)
+}
+pub fn encode_chain_into<'a>(
+    ps: impl Iterator<Item = Payload<'a>>,
+    mut out: &mut [u8],
+) -> Result<usize> {
+    let capacity = out.len();
+    let mut ps = ps.peekable();
+    while let Some(p) = ps.next() {
+        let encrypted = matches!(p.kind, 46 | 53);
+        require(
+            p.kind != 0
+                && if encrypted {
+                    ps.peek().is_none()
+                } else {
+                    p.inner == 0
+                },
+        )?;
+        validate(p)?;
+        let next = if encrypted {
             p.inner
         } else {
-            ps.get(i + 1).map_or(0, |q| q.kind)
+            ps.peek().map_or(0, |q| q.kind)
         };
-        let len = size(p.body.len().checked_add(4).ok_or(InvalidSyntax)?)?;
-        out.extend([next, u8::from(p.critical) << 7]);
-        out.extend(len);
-        out.extend(p.body)
+        let len = payload_len(p)?;
+        let (encoded, remaining) = out.split_at_mut_checked(len).ok_or(InvalidSyntax)?;
+        encoded[..2].copy_from_slice(&[next, u8::from(p.critical) << 7]);
+        encoded[2..4].copy_from_slice(&size(len)?);
+        encoded[4..].copy_from_slice(p.body);
+        out = remaining;
+    }
+    Ok(capacity - out.len())
+}
+pub fn append_chain(out: &mut Vec<u8>, ps: &[Payload]) -> Result<()> {
+    let start = out.len();
+    let length = chain_len(ps.iter().copied())?;
+    out.resize(start.checked_add(length).ok_or(InvalidSyntax)?, 0);
+    if let Err(err) = encode_chain_into(ps.iter().copied(), &mut out[start..]) {
+        out.truncate(start);
+        return Err(err);
     }
     Ok(())
 }
@@ -146,7 +264,7 @@ fn validate(p: Payload) -> Result<()> {
     let mut b = p.body;
     match p.kind {
         33 => {
-            proposals(b)?;
+            visit_proposals(b, |_, _, _, _| {})?;
         }
         34 => {
             key_exchange(b)?;
@@ -179,7 +297,7 @@ fn validate(p: Payload) -> Result<()> {
             })?;
         }
         44 | 45 => {
-            selectors(b)?;
+            visit_selectors(b, |_| {})?;
         }
         46 => require(b.len() >= 25)?,
         53 => {
@@ -200,7 +318,7 @@ pub struct Proposal<'a> {
     pub spi: &'a [u8],
     pub transforms: Vec<Transform<'a>>,
 }
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Transform<'a> {
     pub kind: u8,
     pub id: u16,
@@ -213,28 +331,59 @@ fn record<'a>(b: &mut &'a [u8], more: u8) -> Result<&'a [u8]> {
     require(last == if b.is_empty() { 0 } else { more })?;
     Ok(body)
 }
-pub fn proposals(mut b: &[u8]) -> Result<Vec<Proposal<'_>>> {
-    let mut out = vec![];
+pub fn proposals(b: &[u8]) -> Result<Vec<Proposal<'_>>> {
+    let mut proposals = Vec::new();
+    visit_proposals(b, |number, protocol, spi, transforms| {
+        proposals.push(Proposal {
+            number,
+            protocol,
+            spi,
+            transforms: transforms.iter().collect(),
+        })
+    })?;
+    Ok(proposals)
+}
+pub(crate) struct Transforms<'a>(&'a [u8]);
+impl<'a> Transforms<'a> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = Transform<'a>> {
+        let mut b = self.0;
+        std::iter::from_fn(move || {
+            if b.is_empty() {
+                return None;
+            }
+            let mut t = record(&mut b, 3).ok()?;
+            let [kind, _] = read(&mut t).ok()?;
+            let id = word(&mut t).ok()?;
+            Some(Transform {
+                kind,
+                id,
+                attributes: t,
+            })
+        })
+    }
+}
+pub(crate) fn visit_proposals<'a>(
+    mut b: &'a [u8],
+    mut visit: impl FnMut(u8, u8, &'a [u8], Transforms<'a>),
+) -> Result<()> {
+    let mut index = 0;
     while !b.is_empty() {
         let mut r = record(&mut b, 2)?;
         let [number, protocol, n, count] = read(&mut r)?;
         require(
             number != 0
                 && count > 0
-                && (out.is_empty() || number as usize == out.len() + 1)
-                && (b.is_empty() || number as usize == out.len() + 1),
+                && (index == 0 && b.is_empty() || number as usize == index + 1),
         )?;
         if !matches!(protocol, 1 | 3) {
             return Err(NoProposalChosen);
         }
         require(matches!((protocol, n), (1, 0 | 8) | (3, 4)))?;
         let spi = take(&mut r, n as usize)?;
-        let mut transforms = vec![];
+        let transforms = Transforms(r);
         for _ in 0..count {
             let mut t = record(&mut r, 3)?;
-            let [kind, _] = read(&mut t)?;
-            let id = word(&mut t)?;
-            let attributes = t;
+            take(&mut t, 4)?;
             while !t.is_empty() {
                 let ty = word(&mut t)?;
                 let value = word(&mut t)?;
@@ -242,47 +391,66 @@ pub fn proposals(mut b: &[u8]) -> Result<Vec<Proposal<'_>>> {
                     take(&mut t, value as usize)?;
                 }
             }
-            transforms.push(Transform {
-                kind,
-                id,
-                attributes,
-            });
         }
         require(r.is_empty())?;
-        out.push(Proposal {
-            number,
-            protocol,
-            spi,
-            transforms,
-        })
+        visit(number, protocol, spi, transforms);
+        index += 1;
     }
-    require(!out.is_empty())?;
-    Ok(out)
+    require(index != 0)
 }
 impl Proposal<'_> {
     pub fn encode(&self, more: bool) -> Result<Vec<u8>> {
-        let mut v = vec![
-            if more { 2 } else { 0 },
-            0,
-            0,
-            0,
+        let mut output = vec![0; proposal_len(self.spi, &self.transforms)?];
+        encode_proposal_into(
             self.number,
             self.protocol,
-            u8::try_from(self.spi.len()).map_err(|_| InvalidSyntax)?,
-            u8::try_from(self.transforms.len()).map_err(|_| InvalidSyntax)?,
-        ];
-        v.extend(self.spi);
-        for (i, t) in self.transforms.iter().enumerate() {
-            v.extend([if i + 1 == self.transforms.len() { 0 } else { 3 }, 0]);
-            v.extend(size(8 + t.attributes.len())?);
-            v.extend([t.kind, 0]);
-            v.extend(t.id.to_be_bytes());
-            v.extend(t.attributes)
-        }
-        let n = size(v.len())?;
-        v[2..4].copy_from_slice(&n);
-        Ok(v)
+            self.spi,
+            &self.transforms,
+            more,
+            &mut output,
+        )?;
+        Ok(output)
     }
+}
+fn proposal_len(spi: &[u8], transforms: &[Transform<'_>]) -> Result<usize> {
+    u8::try_from(spi.len()).map_err(|_| InvalidSyntax)?;
+    u8::try_from(transforms.len()).map_err(|_| InvalidSyntax)?;
+    let length = transforms.iter().try_fold(8 + spi.len(), |sum, t| {
+        let len = 8_usize
+            .checked_add(t.attributes.len())
+            .ok_or(InvalidSyntax)?;
+        size(len)?;
+        sum.checked_add(len).ok_or(InvalidSyntax)
+    })?;
+    size(length)?;
+    Ok(length)
+}
+pub fn encode_proposal_into(
+    number: u8,
+    protocol: u8,
+    spi: &[u8],
+    transforms: &[Transform<'_>],
+    more: bool,
+    out: &mut [u8],
+) -> Result<usize> {
+    let length = proposal_len(spi, transforms)?;
+    let out = out.get_mut(..length).ok_or(InvalidSyntax)?;
+    out[..2].copy_from_slice(&[if more { 2 } else { 0 }, 0]);
+    out[2..4].copy_from_slice(&size(length)?);
+    out[4..8].copy_from_slice(&[number, protocol, spi.len() as u8, transforms.len() as u8]);
+    let (encoded_spi, mut tail) = out[8..].split_at_mut(spi.len());
+    encoded_spi.copy_from_slice(spi);
+    for (index, t) in transforms.iter().enumerate() {
+        let len = 8 + t.attributes.len();
+        let (encoded, rest) = tail.split_at_mut(len);
+        encoded[..2].copy_from_slice(&[if index + 1 == transforms.len() { 0 } else { 3 }, 0]);
+        encoded[2..4].copy_from_slice(&size(len)?);
+        encoded[4..6].copy_from_slice(&[t.kind, 0]);
+        encoded[6..8].copy_from_slice(&t.id.to_be_bytes());
+        encoded[8..].copy_from_slice(t.attributes);
+        tail = rest;
+    }
+    Ok(length)
 }
 pub fn key_exchange(mut b: &[u8]) -> Result<(u16, &[u8])> {
     let group = word(&mut b)?;
@@ -306,7 +474,8 @@ pub fn notification(mut b: &[u8]) -> Result<Notify<'_>> {
     let [protocol, n] = read(&mut b)?;
     let code = word(&mut b)?;
     let spi = take(&mut b, n as usize)?;
-    require(matches!((protocol, n), (0 | 1, 0) | (3, 4)))?;
+    // RFC 7296 §3.10 ignores Protocol ID on receipt when no SPI is present.
+    require(n == 0 || (protocol, n) == (3, 4))?;
     if matches!(
         code,
         16388 | 16389 | 16390 | 16430 | 16431 | 16435..=16438 | 16441
@@ -362,12 +531,25 @@ pub fn encode_auth(s: Scheme, sig: &[u8]) -> Result<Vec<u8>> {
     v.extend(sig);
     Ok(v)
 }
+pub(crate) fn auth_algorithm(s: Scheme) -> ([u8; 14], usize) {
+    let (der, len) = identifier(s);
+    let mut algorithm = [13; 14];
+    algorithm[1..].copy_from_slice(&der);
+    (algorithm, len)
+}
 pub fn authentication(mut b: &[u8]) -> Result<(Scheme, &[u8])> {
-    let [method, _, _, _, n] = read(&mut b)?;
+    let [method, _, _, _] = read(&mut b)?;
+    if method != 14 {
+        return Err(AuthenticationFailed);
+    }
+    authentication_data(b)
+}
+pub(crate) fn authentication_data(mut b: &[u8]) -> Result<(Scheme, &[u8])> {
+    let [n] = read(&mut b)?;
     let der = take(&mut b, n as usize)?;
     for s in [Scheme::Ml65, Scheme::Ml87, Scheme::SlhSha2_256s] {
         let (expected, len) = identifier(s);
-        if method == 14 && der == expected && b.len() == len {
+        if der == expected && b.len() == len {
             return Ok((s, b));
         }
     }
@@ -381,10 +563,17 @@ pub struct Selector<'a> {
     pub start: &'a [u8],
     pub end: &'a [u8],
 }
-pub fn selectors(mut b: &[u8]) -> Result<Vec<Selector<'_>>> {
+pub fn selectors(b: &[u8]) -> Result<Vec<Selector<'_>>> {
+    let mut out = vec![];
+    visit_selectors(b, |selector| out.push(selector))?;
+    Ok(out)
+}
+pub(crate) fn visit_selectors<'a>(
+    mut b: &'a [u8],
+    mut visit: impl FnMut(Selector<'a>),
+) -> Result<()> {
     let [count, _, _, _] = read(&mut b)?;
     require(count != 0)?;
-    let mut out = vec![];
     for _ in 0..count {
         let [ty, protocol] = read(&mut b)?;
         let n = word(&mut b)?;
@@ -404,7 +593,7 @@ pub fn selectors(mut b: &[u8]) -> Result<Vec<Selector<'_>>> {
         {
             return Err(TsUnacceptable);
         }
-        out.push(Selector {
+        visit(Selector {
             protocol,
             start_port,
             end_port,
@@ -412,8 +601,7 @@ pub fn selectors(mut b: &[u8]) -> Result<Vec<Selector<'_>>> {
             end,
         });
     }
-    require(b.is_empty())?;
-    Ok(out)
+    require(b.is_empty())
 }
 pub fn encode_selectors(ts: &[Selector]) -> Result<Vec<u8>> {
     let mut v = vec![u8::try_from(ts.len()).map_err(|_| InvalidSyntax)?, 0, 0, 0];
@@ -447,4 +635,73 @@ pub fn check_kem(group: u16, response: bool, bytes: &[u8]) -> Result<()> {
         _ => return Err(InvalidKePayload),
     };
     require(bytes.len() == expected)
+}
+
+/// One SK or SKF packet from a serialized inner payload chain.
+pub struct EncryptedPart<'a> {
+    inner: u8,
+    fragment: Option<(u16, u16)>,
+    plaintext: &'a [u8],
+}
+impl EncryptedPart<'_> {
+    pub fn encoded_len(&self) -> usize {
+        (if self.fragment.is_some() { 61 } else { 57 }) + self.plaintext.len()
+    }
+
+    /// Build the authenticated header and the AEAD body in caller-owned storage.
+    /// The caller supplies a unique explicit IV and seals the body and tag in place.
+    pub fn encode_into<'a>(
+        &self,
+        header: Header,
+        iv: &[u8; 8],
+        output: &'a mut [u8],
+    ) -> Result<(&'a [u8], &'a mut [u8])> {
+        let length = self.encoded_len();
+        let packet = output.get_mut(..length).ok_or(InvalidSyntax)?;
+        let kind = if self.fragment.is_some() { 53 } else { 46 };
+        write_header(header, kind, length, packet)?;
+        packet[28..30].copy_from_slice(&[self.inner, 0]);
+        packet[30..32].copy_from_slice(&size(length - 28)?);
+        let aad_len = if let Some((index, count)) = self.fragment {
+            packet[32..34].copy_from_slice(&index.to_be_bytes());
+            packet[34..36].copy_from_slice(&count.to_be_bytes());
+            36
+        } else {
+            32
+        };
+        let (aad, rest) = packet.split_at_mut(aad_len);
+        rest[..8].copy_from_slice(iv);
+        let body = &mut rest[8..];
+        body[..self.plaintext.len()].copy_from_slice(self.plaintext);
+        body[self.plaintext.len()..].fill(0);
+        Ok((aad, body))
+    }
+}
+pub(crate) const MAX_FRAGMENTS: usize = 128;
+pub(crate) const MAX_OUTBOUND_PLAIN: usize = 65535 - 32;
+
+/// Plan IKE SK/SKF packet boundaries for the configured datagram budget.
+/// Passing no datagram budget selects unfragmented stream framing.
+pub fn encrypted_parts(
+    inner: u8,
+    plain: &[u8],
+    datagram_limit: Option<usize>,
+    allow_fragments: bool,
+) -> Result<impl ExactSizeIterator<Item = EncryptedPart<'_>>> {
+    require(plain.len() <= MAX_OUTBOUND_PLAIN)?;
+    let max = datagram_limit.unwrap_or(65535).min(65535);
+    let fragment = plain.len() + 57 > max;
+    require(!fragment || (datagram_limit.is_some() && allow_fragments && max > 61))?;
+    let limit = if fragment {
+        max - 61
+    } else {
+        plain.len().max(1)
+    };
+    let count = plain.len().div_ceil(limit).max(1);
+    require(count <= MAX_FRAGMENTS)?;
+    Ok((0..count).map(move |index| EncryptedPart {
+        inner: if index == 0 { inner } else { 0 },
+        fragment: fragment.then_some(((index + 1) as u16, count as u16)),
+        plaintext: &plain[index * limit..((index + 1) * limit).min(plain.len())],
+    }))
 }

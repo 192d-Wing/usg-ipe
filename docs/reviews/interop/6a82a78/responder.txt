@@ -1,0 +1,18 @@
+strongswan: IPsec-based VPN solution focused on security and ease of use, supporting IKEv1/IKEv2 and MOBIKE
+strongswan: https://www.strongswan.org/
+strongswan: 5974 KiB
+OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026)
+aarch64
+14[CFG] selected proposal: IKE:AES_GCM_16_256/PRF_HMAC_SHA2_384/ECP_384/KE1_ML_KEM_1024
+09[IKE] authentication of 'ipe' with ML_DSA_87 successful
+09[IKE] authentication of 'peer' (myself) with ML_DSA_87 successful
+09[IKE] IKE_SA ipe-lab[1] established between 10.88.6.162[peer]...10.88.6.162[ipe]
+09[CFG] selected proposal: ESP:AES_GCM_16_256/EXT_SEQ
+09[IKE] CHILD_SA lab{1} established with SPIs c89bc2de_i 7611b317_o and TS 10.80.0.2/32 === 10.80.0.1/32
+08[CFG] selected proposal: ESP:AES_GCM_16_256/ECP_384/EXT_SEQ/KE1_ML_KEM_1024
+12[IKE] inbound CHILD_SA lab{2} established with SPIs cb372eac_i a0953a7a_o and TS 10.80.0.2/32 === 10.80.0.1/32
+11[IKE] closing CHILD_SA lab{1} with SPIs c89bc2de_i (28 bytes) 7611b317_o (28 bytes) and TS 10.80.0.2/32 === 10.80.0.1/32
+11[IKE] outbound CHILD_SA lab{2} established with SPIs cb372eac_i a0953a7a_o and TS 10.80.0.2/32 === 10.80.0.1/32
+11[IKE] rekeyed CHILD_SA lab{1} with SPIs c89bc2de_i 7611b317_o with lab{2} with SPIs cb372eac_i a0953a7a_o
+14[CFG] selected proposal: IKE:AES_GCM_16_256/PRF_HMAC_SHA2_384/ECP_384/KE1_ML_KEM_1024
+15[IKE] IKE_SA ipe-lab[2] rekeyed between 10.88.6.162[peer]...10.88.6.162[ipe]

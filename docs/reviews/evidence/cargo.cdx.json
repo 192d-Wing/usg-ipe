@@ -158,7 +158,12 @@
     {
       "bom-ref": "pkg:cargo/digest@0.11.3",
       "name": "digest",
-      "purl": "pkg:cargo/digest@0.11.3",
+      "properties": [
+        {
+          "name": "usg-ipe:vendored-path",
+          "value": "vendor/digest-0.11.3"
+        }
+      ],
       "type": "library",
       "version": "0.11.3"
     },
@@ -228,7 +233,12 @@
     {
       "bom-ref": "pkg:cargo/hmac@0.13.0",
       "name": "hmac",
-      "purl": "pkg:cargo/hmac@0.13.0",
+      "properties": [
+        {
+          "name": "usg-ipe:vendored-path",
+          "value": "vendor/hmac-0.13.0"
+        }
+      ],
       "type": "library",
       "version": "0.13.0"
     },
@@ -256,7 +266,12 @@
     {
       "bom-ref": "pkg:cargo/keccak@0.2.4",
       "name": "keccak",
-      "purl": "pkg:cargo/keccak@0.2.4",
+      "properties": [
+        {
+          "name": "usg-ipe:vendored-path",
+          "value": "vendor/keccak-0.2.4"
+        }
+      ],
       "type": "library",
       "version": "0.2.4"
     },
@@ -291,14 +306,24 @@
     {
       "bom-ref": "pkg:cargo/ml-kem@0.3.8",
       "name": "ml-kem",
-      "purl": "pkg:cargo/ml-kem@0.3.8",
+      "properties": [
+        {
+          "name": "usg-ipe:vendored-path",
+          "value": "vendor/ml-kem-0.3.8"
+        }
+      ],
       "type": "library",
       "version": "0.3.8"
     },
     {
       "bom-ref": "pkg:cargo/module-lattice@0.2.7",
       "name": "module-lattice",
-      "purl": "pkg:cargo/module-lattice@0.2.7",
+      "properties": [
+        {
+          "name": "usg-ipe:vendored-path",
+          "value": "vendor/module-lattice-0.2.7"
+        }
+      ],
       "type": "library",
       "version": "0.2.7"
     },
@@ -438,7 +463,12 @@
     {
       "bom-ref": "pkg:cargo/sha2@0.11.3",
       "name": "sha2",
-      "purl": "pkg:cargo/sha2@0.11.3",
+      "properties": [
+        {
+          "name": "usg-ipe:vendored-path",
+          "value": "vendor/sha2-0.11.3"
+        }
+      ],
       "type": "library",
       "version": "0.11.3"
     },
@@ -738,6 +768,7 @@
       "dependsOn": [
         "pkg:cargo/block-buffer@0.12.3",
         "pkg:cargo/const-oid@0.10.3",
+        "pkg:cargo/cpufeatures@0.3.2",
         "pkg:cargo/crypto-common@0.2.2",
         "pkg:cargo/ctutils@0.4.9",
         "pkg:cargo/zeroize@1.9.2"
@@ -844,7 +875,8 @@
       "dependsOn": [
         "pkg:cargo/cfg-if@1.0.5",
         "pkg:cargo/cpufeatures@0.3.2",
-        "pkg:cargo/hybrid-array@0.4.16"
+        "pkg:cargo/hybrid-array@0.4.16",
+        "pkg:cargo/zeroize@1.9.2"
       ],
       "ref": "pkg:cargo/keccak@0.2.4"
     },
@@ -865,12 +897,10 @@
     },
     {
       "dependsOn": [
-        "pkg:cargo/const-oid@0.10.3",
         "pkg:cargo/crypto-common@0.2.2",
         "pkg:cargo/ctutils@0.4.9",
         "pkg:cargo/hybrid-array@0.4.16",
         "pkg:cargo/module-lattice@0.2.7",
-        "pkg:cargo/pkcs8@0.11.0",
         "pkg:cargo/shake@0.1.0",
         "pkg:cargo/signature@3.0.0",
         "pkg:cargo/zeroize@1.9.2"
@@ -884,7 +914,6 @@
         "pkg:cargo/keccak@0.2.4",
         "pkg:cargo/kem@0.3.0",
         "pkg:cargo/module-lattice@0.2.7",
-        "pkg:cargo/pkcs8@0.11.0",
         "pkg:cargo/rand_core@0.10.1",
         "pkg:cargo/sha3@0.12.0",
         "pkg:cargo/shake@0.1.0",
@@ -927,7 +956,8 @@
     {
       "dependsOn": [
         "pkg:cargo/cpufeatures@0.3.2",
-        "pkg:cargo/universal-hash@0.6.1"
+        "pkg:cargo/universal-hash@0.6.1",
+        "pkg:cargo/zeroize@1.9.2"
       ],
       "ref": "pkg:cargo/poly1305@0.9.1"
     },
@@ -1144,6 +1174,7 @@
         "pkg:cargo/ml-dsa@0.1.3",
         "pkg:cargo/ml-kem@0.3.8",
         "pkg:cargo/p384@0.14.0",
+        "pkg:cargo/poly1305@0.9.1",
         "pkg:cargo/serde_json@1.0.157",
         "pkg:cargo/sha1@0.11.0",
         "pkg:cargo/sha2@0.11.3",

@@ -1,0 +1,21 @@
+# Next E1b gate after responder final-rekey rollback
+
+**Release decision · HOLD.** The next blocker is initiator rollback during final key derivation and old-IKE-SA retirement request sealing.
+
+Codex and independent read-only reviewer `message_id_review` assessed clean commit `763305fdfbc17ccdac9db85a54a4ecbd21f24cb7`, tree `0a814646d76cf51d5b42baeb61cc98e9daa2e142`. The original ARM64 and qualified AVX-512 Linux packages were produced with Rust 1.100.0 and their ELF/debug identities and checksums were rechecked. The development checkout retains earlier work. No production changes were made in this review. [Responder sign-off](e1b-final-rekey-rollback.md) · [Native CI](https://github.com/1456055067/usg-ipe/actions/runs/52677740248)
+
+**E1b-INITIATOR-FINAL-REKEY-COMPLETION · Medium.** The initiator commits its inbound KEX guard after the provider completes KEX, then derives the final Child SA KEYMAT or IKE successor keys. A short PRF result or unwind during that derivation wipes pending and partial key owners using existing guards, while the old request remains cached with its retransmission timer and the consumed response's Message ID. At that point the local private KEX key has already been erased. A retransmission can therefore solicit a response that the initiator can no longer complete. [Inbound KEX commit](../../src/ike_fsm.rs#L2350) · [Completion](../../src/ike_fsm.rs#L2462) · [PRF check](../../src/schedule.rs#L92)
+
+A second failure point affects IKE rekey retirement. After deriving the successor, the initiator advances its Message ID and enters `RetireIke` before sealing the old-SA DELETE. A seal failure wipes the successor but leaves `RetireIke` without a successor or a newly armed timer. The ordinary local Delete command is unavailable from that stage. The old SA still owns its traffic keys. The existing failure unit test verifies successor and pending erasure and retention of the old key, without checking stage or timer recovery. The IKE FSM maintainer owns the finding. [IKE retirement staging](../../src/ike_fsm.rs#L2486) · [Local unit fixture](../../src/ike_fsm.rs#L2987)
+
+The reviewer confirmed the retirement ordering on matching provider ELFs. ARM64 stores the Message ID, `RetireIke` stage and timer token at `0x5266c–0x5267c` before the seal call at `0x526bc`. AVX-512 writes the stage at `0x85809` before the seal call at `0x85871`. Its initiator final completion returns derivation failure directly at `0x7ec14–0x7ec1c`.
+
+Keep final derivation and any initial retirement flight under the initiator’s rollback transaction. Verify both rekey kinds with a short provider PRF result and typed unwind, plus returned error and unwind while sealing the old-SA DELETE. Require pending and successor material to be erased on abandonment, no stale send or timer, no install or rotation action, continued old-SA ESP and a working local teardown path. Check zero allocations on ordinary error and verify the old-SA Message ID and IV policy. Matched ARM64 and AVX-512 native fault evidence and independent re-review of the fix are required for closure. RFC 7296 §§2.2 and 2.18 govern Message IDs and IKE rekey. RFC 9370 §2.2.4 specifies final derivation for multiple key exchanges. [RFC 7296](https://www.rfc-editor.org/rfc/rfc7296.html#section-2.18) · [RFC 9370](https://www.rfc-editor.org/rfc/rfc9370.html#section-2.2.4)
+
+| Gate | Result | Evidence |
+|---|---|---|
+| Responder final-rekey rollback | PASS within scope | Independent sign-off on the exact native snapshot. |
+| Local pinned checks | PASS | ARM64 macOS. `cargo fmt --all --check`, `cargo clippy --locked --offline --all-targets -- -D warnings`, and `RUSTFLAGS=-Dwarnings cargo test --locked --offline --release`. 78 passed and one guarded stack fixture was ignored by default. |
+| Initiator final derivation and retirement rollback | FAIL | Independent source and matched-binary review confirm the ordering and state mismatch. Dedicated native fault witnesses and remediation re-review are pending. |
+
+Selected SP 800-53 Rev. 5 mappings are SC-12 for transient key custody, SA-11 for failure-path testing and SR-4 for matched ELF identity. Relevant Power of Ten checks cover scope and checked state transitions.

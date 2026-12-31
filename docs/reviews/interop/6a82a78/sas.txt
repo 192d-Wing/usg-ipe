@@ -1,0 +1,11 @@
+ipe-lab: #2, ESTABLISHED, IKEv2, f8c984972f4d03bd_i 2661ecfcebd3383d_r*
+  local  'peer' @ 10.88.6.162[4500]
+  remote 'ipe' @ 10.88.6.162[39076]
+  AES_GCM_16-256/PRF_HMAC_SHA2_384/ECP_384/KE1_ML_KEM_1024
+  established 27s ago
+  lab: #2, reqid 1, INSTALLED, TUNNEL-in-UDP, ESP:AES_GCM_16-256/ECP_384/KE1_ML_KEM_1024/ESN
+    installed 27s ago
+    in  cb372eac,     56 bytes,     2 packets,    28s ago
+    out a0953a7a,     56 bytes,     2 packets,    27s ago
+    local  10.80.0.2/32
+    remote 10.80.0.1/32
