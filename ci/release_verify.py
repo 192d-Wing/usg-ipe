@@ -43,6 +43,8 @@ def fail(message):
 
 
 def command(*argv):
+    # The executable and all option names are fixed below. Arguments derived
+    # from CLI input are validated before this function is called; no shell runs.
     return subprocess.check_output(argv)
 
 
@@ -69,14 +71,14 @@ def parse_manifest(raw, sha, run, attempt):
     files = {}
     artifacts = {}
     for line in lines[3:]:
-        match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+        match = re.fullmatch(r"([0-9a-f]{64}) {2}(.+)", line)
         if match:
             value, name = match.groups()
             if name in files:
                 fail(f"duplicate manifest file: {name}")
             files[name] = value
             continue
-        match = re.fullmatch(r"artifact (assurance|e1b-arm64) id=([0-9]+) digest=sha256:([0-9a-f]{64})", line)
+        match = re.fullmatch(r"artifact (assurance|e1b-arm64) id=(\d+) digest=sha256:([0-9a-f]{64})", line)
         if match:
             name, artifact_id, value = match.groups()
             if name in artifacts:
@@ -89,31 +91,50 @@ def parse_manifest(raw, sha, run, attempt):
     return files, artifacts
 
 
+def safe_zip_members(archive, path):
+    names = archive.namelist()
+    if len(names) > 1000 or sum(member.file_size for member in archive.infolist()) > 256 * 1024 * 1024:
+        fail(f"oversized ZIP contents in {path.name}")
+    if len(names) != len(set(names)):
+        fail(f"duplicate ZIP members in {path.name}")
+    if any(name.startswith("/") or ".." in Path(name).parts or "\\" in name for name in names):
+        fail(f"unsafe ZIP member in {path.name}")
+
+
+def checked_member(archive, path, prefix, line, checked):
+    match = re.fullmatch(r"([0-9a-f]{64}) {2}(.+)", line)
+    if not match:
+        fail(f"malformed checksum line in {path.name}")
+    expected, relative = match.groups()
+    if relative in checked or relative.startswith("/") or ".." in Path(relative).parts or "\\" in relative:
+        fail(f"duplicate or unsafe checksum member in {path.name}")
+    checked.add(relative)
+    if digest(archive.read(prefix + relative)) != expected:
+        fail(f"internal checksum mismatch: {path.name}:{relative}")
+
+
 def check_zip(path, checksums_name, prefix):
     with zipfile.ZipFile(path) as archive:
-        names = archive.namelist()
-        if len(names) > 1000 or sum(member.file_size for member in archive.infolist()) > 256 * 1024 * 1024:
-            fail(f"oversized ZIP contents in {path.name}")
-        if len(names) != len(set(names)):
-            fail(f"duplicate ZIP members in {path.name}")
-        if any(name.startswith("/") or ".." in Path(name).parts for name in names):
-            fail(f"unsafe ZIP member in {path.name}")
-        checksums = archive.read(checksums_name).decode("ascii").splitlines()
+        safe_zip_members(archive, path)
+        checksum_bytes = archive.read(checksums_name)
+        if len(checksum_bytes) > 65536:
+            fail(f"oversized checksum list in {path.name}")
+        checksums = checksum_bytes.decode("ascii").splitlines()
         checked = set()
         for line in checksums:
-            match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
-            if not match:
-                fail(f"malformed checksum line in {path.name}")
-            expected, relative = match.groups()
-            if relative in checked or relative.startswith("/") or ".." in Path(relative).parts:
-                fail(f"duplicate or unsafe checksum member in {path.name}")
-            checked.add(relative)
-            if digest(archive.read(prefix + relative)) != expected:
-                fail(f"internal checksum mismatch: {path.name}:{relative}")
-        for name in ("libusg_ipe.so", "libusg_ipe.so.debug"):
-            if name not in checked:
-                fail(f"missing provider checksum: {path.name}:{name}")
-        return {name: digest(archive.read(prefix + name)) for name in ("libusg_ipe.so", "libusg_ipe.so.debug")}
+            checked_member(archive, path, prefix, line, checked)
+        provider_names = ("libusg_ipe.so", "libusg_ipe.so.debug")
+        if not set(provider_names).issubset(checked):
+            fail(f"missing provider checksum in {path.name}")
+        return {name: digest(archive.read(prefix + name)) for name in provider_names}
+
+
+def bundle_file(bundle, filename):
+    path = bundle / filename
+    resolved = path.resolve(strict=True)
+    if path.is_symlink() or resolved.parent != bundle or not resolved.is_file():
+        fail(f"unsafe bundle member: {filename}")
+    return resolved
 
 
 def verify_attestation(path, sha):
@@ -133,7 +154,7 @@ def verify_attestation(path, sha):
     fail(f"signed subject mismatch: {path.name}")
 
 
-def verify(sha, run, bundle_dir):
+def check_run(sha, run):
     if not HEX40.fullmatch(sha) or not run.isdecimal():
         fail("expected a full source SHA and numeric run ID")
     run_data = api(f"actions/runs/{run}")
@@ -160,10 +181,10 @@ def verify(sha, run, bundle_dir):
         jobs[name] = job["conclusion"]
     if not JOBS.issubset(jobs) or any(jobs[name] != "success" for name in JOBS):
         fail("a required native or provenance job is missing, skipped, or failed")
+    return attempt
 
-    bundle = Path(bundle_dir)
-    manifest = bundle / "release-manifest.txt"
-    files, manifest_artifacts = parse_manifest(manifest.read_bytes(), sha, run, attempt)
+
+def check_artifacts(run, bundle, files, manifest_artifacts):
     artifact_data = api(f"actions/runs/{run}/artifacts?per_page=100")
     if artifact_data["total_count"] > 100:
         fail("artifact list requires pagination")
@@ -173,27 +194,44 @@ def verify(sha, run, bundle_dir):
         if len(matches) != 1 or matches[0]["expired"]:
             fail(f"missing, duplicate, or expired original artifact: {name}")
         item = matches[0]
-        path = bundle / filename
+        path = bundle_file(bundle, filename)
         actual = digest(path.read_bytes())
         if (item["id"], item["digest"]) != (manifest_artifacts[name][0], f"sha256:{actual}"):
             fail(f"artifact API digest or ID mismatch: {name}")
         if files[f"evidence/{filename}"] != actual or manifest_artifacts[name][1] != actual:
             fail(f"manifest archive digest mismatch: {name}")
 
+
+def check_inputs(sha, files):
     for name in INPUTS:
         if digest(command("git", "show", f"{sha}:{name}")) != files[name]:
             fail(f"source input digest mismatch: {name}")
-    for name in (*ARTIFACTS.values(), manifest.name):
-        verify_attestation(bundle / name, sha)
+
+
+def check_packages(bundle, files):
     packages = (
         ("assurance.zip", "e1b/SHA256SUMS", "e1b/", "evidence/x86-64/e1b"),
         ("e1b-arm64.zip", "SHA256SUMS", "", "evidence/arm64"),
     )
     for filename, checksums, prefix, manifest_prefix in packages:
-        provider_hashes = check_zip(bundle / filename, checksums, prefix)
+        provider_hashes = check_zip(bundle_file(bundle, filename), checksums, prefix)
         for name, value in provider_hashes.items():
             if files[f"{manifest_prefix}/{name}"] != value:
                 fail(f"manifest provider digest mismatch: {filename}:{name}")
+
+
+def verify(sha, run, bundle_dir):
+    attempt = check_run(sha, run)
+    bundle = Path(bundle_dir).resolve(strict=True)
+    if not bundle.is_dir():
+        fail("bundle directory is missing")
+    manifest = bundle_file(bundle, "release-manifest.txt")
+    files, manifest_artifacts = parse_manifest(manifest.read_bytes(), sha, run, attempt)
+    check_artifacts(run, bundle, files, manifest_artifacts)
+    check_inputs(sha, files)
+    for name in (*ARTIFACTS.values(), manifest.name):
+        verify_attestation(bundle_file(bundle, name), sha)
+    check_packages(bundle, files)
     print(f"PASS: exact main-branch run {run}, source {sha}, both archives and three signed subjects")
 
 
