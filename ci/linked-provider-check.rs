@@ -27,17 +27,6 @@ fn main() {
     #[cfg(target_arch = "x86_64")]
     if std::env::args()
         .skip(1)
-        .any(|arg| arg == "--require-sse2-only")
-    {
-        assert!(std::arch::is_x86_feature_detected!("sse2"));
-        assert!(!std::arch::is_x86_feature_detected!("avx"));
-        assert!(!std::arch::is_x86_feature_detected!("avx2"));
-        assert!(!std::arch::is_x86_feature_detected!("avx512f"));
-        println!("SSE2 is enabled; AVX and AVX-512F are unavailable");
-    }
-    #[cfg(target_arch = "x86_64")]
-    if std::env::args()
-        .skip(1)
         .any(|arg| arg == "--require-avx512")
     {
         assert!(

@@ -2,6 +2,7 @@ name: Rust assurance
 on:
   pull_request:
   push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       avx512:
@@ -201,31 +202,52 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
   verify-sse2:
-    needs: verify
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      RUSTFLAGS: '-Dwarnings --cfg chacha20_backend="sse2"'
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: assurance
-          path: evidence
-      - name: Exercise the exact x86-64 ELF with an SSE2-only CPU
+          persist-credentials: false
+      - run: rustup toolchain install 1.100.0 --profile minimal
+      - run: cargo fetch --locked
+      - run: cargo test --locked --offline --release
+      - name: Package and exercise a forced ChaCha SSE2 production ELF
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_ARCH" = X64
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-user
+          test "$(uname -sm)" = 'Linux x86_64'
+          bash ci/package-linux-x86_64.sh evidence/e1b
           cd evidence/e1b
-          sha256sum --check SHA256SUMS
-          chmod +x linked-provider-check
-          LD_LIBRARY_PATH="$PWD" qemu-x86_64 -cpu core2 -L / ./linked-provider-check --require-sse2-only | tee sse2-execution.txt
+          sha256sum --check --strict SHA256SUMS
+          grep -F 'RUSTFLAGS=-Dwarnings --cfg chacha20_backend="sse2"' build.txt
+          grep -Fq 'chacha20::ChaChaCore<chacha20::R20, chacha20::variants::Ietf>' symbols.txt
+          if grep -Fq 'chacha20::backends::avx2::' symbols.txt; then exit 1; fi
+          if grep -Fq 'chacha20::backends::soft::' symbols.txt; then exit 1; fi
+          chmod +x linked-provider-check host-keymat-check
+          LD_LIBRARY_PATH="$PWD" ldd ./host-keymat-check | grep -F "libusg_ipe.so => $PWD/libusg_ipe.so ("
+          {
+            uname -smr
+            lscpu
+            LD_LIBRARY_PATH="$PWD" ./linked-provider-check
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check lifecycle
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check esp-scratch
+            LD_LIBRARY_PATH="$PWD" ./host-keymat-check rollback-and-unwind
+            if ! command -v gdb >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends gdb
+            fi
+            LD_LIBRARY_PATH="$PWD" gdb -nx -batch -x transitive-unwind-check.py --args ./host-keymat-check transitive-unwind
+          } | tee sse2-execution.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: e1b-sse2-execution
-          path: evidence/e1b/sse2-execution.txt
-          if-no-files-found: warn
+          name: e1b-sse2
+          path: evidence/e1b/
+          if-no-files-found: error
           retention-days: 14
   verify-arm64:
     if: github.event_name != 'workflow_dispatch' || inputs.arm64
