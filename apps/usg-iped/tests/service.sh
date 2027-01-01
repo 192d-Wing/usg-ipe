@@ -76,7 +76,8 @@ for phase in crash restart expiry; do
         if wait "$l"; then exit 1; fi
         case "$forced_signal" in KILL) expected_signal=9;; ABRT) expected_signal=6;; esac
         grep -Fxq "signal=$expected_signal core=false" left/termination
-        test -z "$(find /run/ipe-cores -name "core.*" -print -quit)"
+        core_file=$(find /run/ipe-cores -name "core.*" -print -quit)
+        test -z "$core_file"
         if grep -q "category=session direction=local outcome=erased" left/events; then exit 1; fi
         echo "PASS $forced_signal wait status, no core, no graceful erasure claim; live daemon denied core limits and blocked SIGUSR1"
         for target in 10.1.0.1 2001:db8:1::1;do
