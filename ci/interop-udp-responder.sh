@@ -2,11 +2,17 @@
 # Disposable GitHub Linux runner only. The peer runs with its own network namespace.
 set -euo pipefail
 test "$RUNNER_ENVIRONMENT" = github-hosted
-test "$#" = 4
+test "$#" = 4 || test "$#" = 5
 daemon=$(realpath "$1")
 provision=$(realpath "$2")
 fixture=$(realpath "$3")
 profile=$4
+transport=udp
+if [[ "$#" == 5 ]]; then
+    test "$profile" = pure
+    adapter=$(realpath "$5")
+    transport=tcp
+fi
 case "$profile" in
     pure) ke=mlkem1024 ;;
     hybrid) ke=ecp384-ke1_mlkem1024 ;;
@@ -21,11 +27,13 @@ sudo install -d -o root -g root -m 755 "$root_lab/control"
 ns=ipe-responder-$$
 peer=ipe-initiator-$$
 supervisor=
+bridge=
 cleanup() {
     if [[ -n "$supervisor" ]]; then
         if [[ -s "$root_lab/control/pid" ]]; then sudo kill -TERM "$(cat "$root_lab/control/pid")" 2>/dev/null || true; fi
         wait "$supervisor" || true
     fi
+    if [[ -n "$bridge" ]]; then wait "$bridge" || true; fi
     docker rm -f "$peer" >/dev/null 2>&1 || true
     sudo ip netns del "$ns" 2>/dev/null || true
     sudo rm -rf "$root_lab"
@@ -111,9 +119,9 @@ buffer_bytes = 4194304
 id = "initiator"
 role = "responder"
 profile = "$profile"
-local = "192.0.2.1:500"
+local = "192.0.2.1:$([[ "$transport" == tcp ]] && echo 4500 || echo 500)"
 remote = "192.0.2.2:500"
-transport = "udp"
+transport = "$transport"
 udp_budget = 2048
 local_id = "peer"
 peer_id = "ipe"
@@ -190,16 +198,25 @@ done
 cat "$lab/load"
 grep -F 'loaded connection' "$lab/load"
 start() {
-    sudo rm -f "$root_lab/control/pid" "$root_lab/control/events"
+    sudo rm -f "$root_lab/control/pid" "$root_lab/control/events" "$root_lab/control/listening"
     sudo ip netns exec "$ns" unshare --mount --propagation private bash -euc '
         cd "$1"
         mount -t tmpfs -o mode=755,nosuid,nodev,noexec tmpfs /run
         mkdir -p /run/credentials/usg-iped
         mount --bind credentials /run/credentials/usg-iped
         mount -o remount,bind,ro,nosuid,nodev,noexec /run/credentials/usg-iped
-        exec python3 "$2" "$3" "$4"
-    ' sh "$lab" "$fixture" "$(id -u)" "$(id -g)" &
+        exec python3 "$2" "$3" "$4" "$5"
+    ' sh "$lab" "$fixture" "$(id -u)" "$(id -g)" "$transport" &
     supervisor=$!
+    if [[ "$transport" == tcp ]]; then
+        for _ in {1..20}; do
+            if test -f "$root_lab/control/listening"; then break; fi
+            sleep .25
+        done
+        test -f "$root_lab/control/listening"
+        sudo ip netns exec "$ns" "$adapter" | tee "$lab/tcp-counts" >/dev/null &
+        bridge=$!
+    fi
     for _ in {1..20}; do
         if test -s "$root_lab/control/pid" && test -f "$root_lab/control/events"; then sleep .5; return; fi
         sleep .25
@@ -210,6 +227,11 @@ stop() {
     sudo kill -TERM "$(cat "$root_lab/control/pid")"
     wait "$supervisor"
     supervisor=
+    if [[ -n "$bridge" ]]; then
+        wait "$bridge"
+        bridge=
+        cat "$lab/tcp-counts"
+    fi
 }
 traffic() {
     docker exec "$peer" ping -I 10.80.0.2 -c 1 -W 2 10.80.0.1 >/dev/null
@@ -251,7 +273,7 @@ for direction in in out; do
     counter=$(sudo ip netns exec "$ns" nft list counter inet ipe "udp_esp_$direction")
     grep -Eq 'packets [1-9][0-9]*' <<<"$counter"
 done
-printf 'PASS authenticated %s UDP tunnel with bidirectional protected traffic\n' "$profile"
+printf 'PASS authenticated %s %s tunnel with bidirectional protected traffic\n' "$profile" "${transport^^}"
 followup_count() {
     docker exec "$peer" awk '/parsed IKE_FOLLOWUP_KE response/ {total++} END {print total+0}' /tmp/ipe-exchanges.log
 }
@@ -285,5 +307,8 @@ zero_sas
 await_event 'category=session direction=local outcome=erased'
 if sudo ip netns exec "$ns" ping -I 10.80.0.1 -c 1 -W 1 10.80.0.2 >/dev/null; then exit 1; fi
 stop
+if [[ "$transport" == tcp ]]; then
+    grep -Eq '^TCP records to responder: IKE=[1-9][0-9]* ESP=[1-9][0-9]*; from responder: IKE=[1-9][0-9]* ESP=[1-9][0-9]*$' "$lab/tcp-counts"
+fi
 echo 'PASS authenticated deletion and zero peer Child SAs'
 sha256sum "$daemon"

@@ -22,16 +22,33 @@ def connected(kind, protocol, port):
 
 
 def main():
-    uid, gid = map(int, sys.argv[1:])
+    uid, gid = map(int, sys.argv[1:3])
+    transport = sys.argv[3]
     if not uid or not gid:
         raise ValueError("daemon requires a non-root identity")
-    ike = connected(socket.SOCK_DGRAM, socket.IPPROTO_UDP, 500)
-    floated = connected(socket.SOCK_DGRAM, socket.IPPROTO_UDP, 4500)
-    direct = connected(socket.SOCK_RAW, 50, 50)
+    config = Path("service.toml")
+    if transport == "tcp":
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((LOCAL, 4500))
+            listener.listen(1)
+            listener.settimeout(10)
+            Path("../control/listening").touch()
+            ike, (host, port) = listener.accept()
+        text = config.read_text().replace('remote = "192.0.2.2:500"', f'remote = "{host}:{port}"')
+        config = Path("../control/tcp.toml")
+        config.write_text(text)
+        extra = []
+    elif transport == "udp":
+        ike = connected(socket.SOCK_DGRAM, socket.IPPROTO_UDP, 500)
+        extra = [connected(socket.SOCK_DGRAM, socket.IPPROTO_UDP, 4500),
+                 connected(socket.SOCK_RAW, 50, 50)]
+    else:
+        raise ValueError("unsupported fixture transport")
     tun = os.open("/dev/net/tun", os.O_RDWR | os.O_CLOEXEC)
     fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH22x", b"tun0", 0x1001))
     control, broker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    descriptors = (ike.fileno(), tun, floated.fileno(), direct.fileno(), broker.fileno())
+    descriptors = (ike.fileno(), tun, *(sock.fileno() for sock in extra), broker.fileno())
     sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 32) for fd in descriptors]
 
     def attach():
@@ -42,12 +59,12 @@ def main():
         os.setgid(gid)
         os.setuid(uid)
 
-    child = subprocess.Popen(["./usg-iped", "serve", "--config", "service.toml"],
+    child = subprocess.Popen(["./usg-iped", "serve", "--config", str(config)],
                              env={}, close_fds=False, preexec_fn=attach)
     for fd in sources:
         os.close(fd)
     os.close(tun)
-    for descriptor in (ike, floated, direct, broker):
+    for descriptor in (ike, *extra, broker):
         descriptor.close()
     Path("../control/pid").write_text(str(child.pid))
     control.settimeout(0.2)
