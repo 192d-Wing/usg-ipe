@@ -2,10 +2,16 @@
 # Disposable GitHub Linux runner only. The peer runs with its own network namespace.
 set -euo pipefail
 test "$RUNNER_ENVIRONMENT" = github-hosted
-test "$#" = 3
+test "$#" = 4
 daemon=$(realpath "$1")
 provision=$(realpath "$2")
 fixture=$(realpath "$3")
+profile=$4
+case "$profile" in
+    pure) ke=mlkem1024 ;;
+    hybrid) ke=ecp384-ke1_mlkem1024 ;;
+    *) exit 2 ;;
+esac
 root_lab=$(mktemp -d /dev/shm/ipe-interop.XXXXXXXX)
 lab=$root_lab/work
 sudo chown root:root "$root_lab"
@@ -90,7 +96,7 @@ chmod 700 "$lab/credentials"
 # The executable resides outside the scratch tmpfs, which may have noexec.
 ln -s "$daemon" "$lab/usg-iped"
 sha256sum "$daemon"
-cat >"$lab/service.toml" <<'TOML'
+cat >"$lab/service.toml" <<TOML
 version = 1
 [limits]
 peers = 1
@@ -104,6 +110,7 @@ buffer_bytes = 4194304
 [[peers]]
 id = "initiator"
 role = "responder"
+profile = "$profile"
 local = "192.0.2.1:500"
 remote = "192.0.2.2:500"
 transport = "udp"
@@ -124,13 +131,13 @@ hard_secs = 600
 soft_bytes = 100000000
 hard_bytes = 120000000
 TOML
-cat <<'CONF' | docker exec -i "$peer" sh -c 'cat >/etc/swanctl/swanctl.conf'
+cat <<CONF | docker exec -i "$peer" sh -c 'cat >/etc/swanctl/swanctl.conf'
 connections {
   pq {
     version = 2
     local_addrs = 192.0.2.2
     remote_addrs = 192.0.2.1
-    proposals = aes256gcm16-prfsha384-mlkem1024
+    proposals = aes256gcm16-prfsha384-$ke
     fragmentation = yes
     encap = yes
     mobike = no
@@ -152,13 +159,28 @@ connections {
         reqid = 23
         local_ts = 10.80.0.2/32
         remote_ts = 10.80.0.1/32
-        esp_proposals = aes256gcm16-mlkem1024-esn
+        esp_proposals = aes256gcm16-$ke-esn
         rekey_time = 0s
       }
     }
   }
 }
 CONF
+if [[ "$profile" == hybrid ]]; then
+    cat <<'CONF' | docker exec -i "$peer" sh -c 'cat >/etc/strongswan.conf'
+include strongswan.d/*.conf
+charon {
+  filelog {
+    witness {
+      path = /tmp/ipe-exchanges.log
+      default = -1
+      enc = 1
+      flush_line = yes
+    }
+  }
+}
+CONF
+fi
 docker exec -d "$peer" /usr/lib/strongswan/charon
 ctl() { docker exec "$peer" swanctl "$@"; }
 for _ in {1..30}; do
@@ -218,14 +240,22 @@ echo 'PASS wrong pin rejected with AUTHENTICATION_FAILED and zero Child SAs'
 stop
 sed -i 's/pin_ref = "wrong-pin"/pin_ref = "peer-pin"/' "$lab/service.toml"
 start
-ctl --initiate --child tunnel --timeout 12
+ctl --initiate --child tunnel --timeout 12 | tee "$lab/positive-result"
+if [[ "$profile" == hybrid ]]; then
+    grep -E 'selected proposal: IKE:.*ECP_384.*ML_KEM_1024' "$lab/positive-result"
+    grep -E 'parsed IKE_INTERMEDIATE response.*KE' "$lab/positive-result"
+fi
 await_event 'category=child direction=local outcome=active'
 traffic
 for direction in in out; do
     counter=$(sudo ip netns exec "$ns" nft list counter inet ipe "udp_esp_$direction")
     grep -Eq 'packets [1-9][0-9]*' <<<"$counter"
 done
-echo 'PASS authenticated pure UDP tunnel with bidirectional protected traffic'
+printf 'PASS authenticated %s UDP tunnel with bidirectional protected traffic\n' "$profile"
+followup_count() {
+    docker exec "$peer" awk '/parsed IKE_FOLLOWUP_KE response/ {total++} END {print total+0}' /tmp/ipe-exchanges.log
+}
+if [[ "$profile" == hybrid ]]; then before_child=$(followup_count); fi
 ctl --rekey --child tunnel
 for _ in {1..30}; do
     if [[ $(grep -c 'category=child direction=local outcome=active' "$root_lab/control/events") -ge 2 ]] &&
@@ -234,10 +264,20 @@ for _ in {1..30}; do
 done
 test "$(grep -c 'category=child direction=local outcome=active' "$root_lab/control/events")" -ge 2
 grep -F 'category=child direction=local outcome=erased' "$root_lab/control/events"
+if [[ "$profile" == hybrid ]]; then
+    after_child=$(followup_count)
+    test "$after_child" -gt "$before_child"
+    echo 'PASS Child rekey received an IKE_FOLLOWUP_KE response'
+fi
 traffic
 echo 'PASS independent initiator Child rekey and bidirectional traffic'
 ctl --rekey --ike pq
 await_event 'category=ike direction=local outcome=rotated'
+if [[ "$profile" == hybrid ]]; then
+    after_ike=$(followup_count)
+    test "$after_ike" -gt "$after_child"
+    echo 'PASS IKE rekey received an IKE_FOLLOWUP_KE response'
+fi
 traffic
 echo 'PASS independent initiator IKE rekey and bidirectional traffic'
 ctl --terminate --ike pq --timeout 10
