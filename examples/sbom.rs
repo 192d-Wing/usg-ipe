@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let packages = metadata["packages"].as_array().expect("packages");
     let root = metadata["resolve"]["root"]
         .as_str()
-        .expect("single root crate");
+        .expect("run from the library workspace root");
     let workspace = Path::new(metadata["workspace_root"].as_str().unwrap());
     let mut ids = BTreeMap::new();
     let mut components = BTreeMap::new();
@@ -20,6 +20,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut entry = json!({"type":"library","bom-ref":purl,"name":name,"version":version});
         if pkg["source"] == "registry+https://github.com/rust-lang/crates.io-index" {
             entry["purl"] = json!(purl);
+        } else if name == "usg-iped" {
+            assert!(pkg["source"].is_null());
+            assert!(
+                metadata["workspace_members"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&pkg["id"])
+            );
+            assert_eq!(
+                Path::new(pkg["manifest_path"].as_str().unwrap()),
+                workspace.join("apps/usg-iped/Cargo.toml")
+            );
+            entry["type"] = json!("application");
         } else if id != root {
             assert!(pkg["source"].is_null());
             let manifest = Path::new(pkg["manifest_path"].as_str().unwrap());

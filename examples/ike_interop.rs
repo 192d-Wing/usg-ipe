@@ -149,7 +149,11 @@ impl Lab {
                 provider: Box::new(ObservedVerification),
                 cipher: Cipher::Aes256Gcm,
                 prf: Prf::Sha384,
-                groups: vec![Group::P384, Group::Kem1024],
+                groups: if env::var_os("IPE_PURE").is_some() {
+                    vec![Group::Kem1024]
+                } else {
+                    vec![Group::P384, Group::Kem1024]
+                },
                 scheme: Scheme::Ml87,
                 signing,
                 peer_key: raw.to_vec(),

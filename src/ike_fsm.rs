@@ -1,11 +1,14 @@
 //! One pinned peer, one outstanding request. Caller supplies monotonic timers
 //! and the observed source address. No sockets or global SA table.
+mod policy;
 use crate::{
     crypto::*,
     schedule::*,
     wire::{self, Header, MessageView, Payload, Payloads, Transform},
 };
 use hmac::digest::block_api::secret_bytes;
+use policy::Binding;
+pub use policy::{MAX_TUNNELS, TunnelPolicy};
 use std::net::SocketAddr;
 use zeroize::{Zeroize, Zeroizing};
 // The profile emits fewer than 16 payloads in any single exchange.
@@ -121,6 +124,14 @@ impl SharedSecrets {
         }
         self.len = len;
     }
+
+    fn wipe_checked(&mut self) -> bool {
+        let verified = self.values[..self.len]
+            .iter_mut()
+            .fold(true, |ok, secret| secret.wipe_checked() & ok);
+        self.len = 0;
+        verified
+    }
 }
 fn rand<const N: usize>() -> Result<[u8; N]> {
     let mut v = [0; N];
@@ -205,6 +216,15 @@ pub struct Config {
 }
 impl Config {
     fn transforms(&self, ike: bool, ke: bool, iv: EspIv) -> ([Transform<'static>; 11], usize) {
+        self.transforms_for(ike, ke, iv, &self.groups)
+    }
+    fn transforms_for(
+        &self,
+        ike: bool,
+        ke: bool,
+        iv: EspIv,
+        groups: &[Group],
+    ) -> ([Transform<'static>; 11], usize) {
         let cipher = match self.cipher {
             Cipher::Aes256Gcm => Transform {
                 kind: 1,
@@ -234,7 +254,7 @@ impl Config {
             })
         }
         if ke {
-            for (j, g) in self.groups.iter().enumerate() {
+            for (j, g) in groups.iter().enumerate() {
                 push(Transform {
                     kind: if j == 0 { 4 } else { 5 + j as u8 },
                     id: *g as u16,
@@ -258,6 +278,7 @@ impl Config {
         spi: &[u8],
         ke: bool,
         policy: EspIvPolicy,
+        number: u8,
     ) -> Result<()> {
         let modes = policy.modes();
         let (mut transforms, mut n) = self.transforms(ike, ke, modes[0]);
@@ -268,7 +289,7 @@ impl Config {
         }
         let mut bytes = [0; 112];
         let n = wire::encode_proposal_into(
-            1,
+            number,
             if ike { 1 } else { 3 },
             spi,
             &transforms[..n],
@@ -286,28 +307,32 @@ impl Config {
         ke: bool,
         policy: EspIvPolicy,
         response: bool,
-    ) -> Result<(&'a [u8], EspIv)> {
+    ) -> Result<(&'a [u8], EspIv, u8)> {
         let b = one(p, 33)?;
         let mut selected = None;
         let mut proposals = 0;
         wire::visit_proposals(b, |number, protocol, data, got| {
             proposals += 1;
-            if number == 1 && protocol == if ike { 1 } else { 3 } && data.len() == n {
+            if selected.is_none()
+                && proposals <= 16
+                && protocol == if ike { 1 } else { 3 }
+                && data.len() == n
+            {
                 selected = self
                     .select_transforms(&got, ike, ke, policy, response)
-                    .map(|iv| (data, iv));
+                    .map(|iv| (data, iv, number));
             }
         })
         .map_err(|_| Error)?;
-        ensure(proposals == 1)?;
-        let (spi, iv) = selected.ok_or(Error)?;
+        let (spi, iv, number) = selected.ok_or(Error)?;
+        ensure(proposals <= 16 && number as usize <= proposals && (!response || proposals == 1))?;
         if n > 0 {
             ensure(spi.iter().any(|b| *b != 0))?
         }
         if n == 4 {
             ensure(u32::from_be_bytes(spi.try_into().map_err(|_| Error)?) >= 256)?
         }
-        Ok((spi, iv))
+        Ok((spi, iv, number))
     }
     fn select_transforms(
         &self,
@@ -319,45 +344,22 @@ impl Config {
     ) -> Option<EspIv> {
         for &iv in policy.modes() {
             let (expected, count) = self.transforms(ike, ke, iv);
-            if !expected[..count]
-                .iter()
-                .all(|want| got.iter().any(|other| other == *want))
-            {
-                continue;
-            }
-            if got.iter().count() == count {
+            if policy::accepts(got, &expected[..count], response) {
                 return Some(iv);
-            }
-            // A request can offer both IV modes for this cipher. A response
-            // must select one mode and must not introduce a transform.
-            if !ike && !response && got.iter().count() == count + 1 {
-                let other = if iv == EspIv::Implicit {
-                    EspIv::Explicit
-                } else {
-                    EspIv::Implicit
-                };
-                let alternate = self.transforms(false, false, other).0[0];
-                if got.iter().any(|value| value == alternate) {
-                    return Some(iv);
-                }
             }
         }
         None
-    }
-    fn selectors(&self, b: &mut Bodies) -> Result<()> {
-        b.push(44, &[&self.tsi])?;
-        b.push(45, &[&self.tsr])
-    }
-    fn check_ts(&self, p: Payloads<'_>) -> Result<()> {
-        ensure(one(p, 44)? == self.tsi && one(p, 45)? == self.tsr)
     }
 }
 
 pub enum Command {
     Start,
     CreateChild,
+    CreateTunnel(u8),
     RekeyChild,
     RekeySpi(u32),
+    /// Close just the Child identified by its current local inbound SPI.
+    DeleteSpi(u32),
     RekeyIke,
     Ping,
     Delete,
@@ -427,7 +429,12 @@ pub enum Audit {
     FragmentExpired,
     SoftQueued,
     ChildActivated,
+    ChildErased,
+    ChildExpiredErased,
+    ChildKeymatErased,
+    RekeyInputsErased,
     IkeRotated,
+    SessionErased,
 }
 pub enum Action {
     Audit(Audit),
@@ -510,6 +517,7 @@ impl ChildInstall<'_> {
 }
 #[derive(Clone, Copy)]
 struct InstalledChild {
+    binding: Binding,
     local: u32,
     remote: u32,
     iv: EspIv,
@@ -536,6 +544,7 @@ enum Stage {
     Follow(usize),
     RekeyAbandoned,
     Info(bool),
+    ReverseDelete,
     Installing {
         local: u32,
         remote: u32,
@@ -795,7 +804,11 @@ impl<'a> DeliveryQueue<'a> {
 impl Drop for DeliveryQueue<'_> {
     fn drop(&mut self) {
         self.out.0.clear();
-        self.out.1.zeroize();
+        if self.out.1.expose().is_empty() {
+            self.out.1.zeroize();
+        } else {
+            self.peer.keymat_erasure = Some(self.out.1.wipe_checked());
+        }
         std::mem::swap(&mut self.peer.actions, &mut self.out);
     }
 }
@@ -908,6 +921,26 @@ fn seal_part(
 pub struct Peer(Box<PeerState>);
 
 impl Peer {
+    /// Take the checked cleanup results from the most recent delivery.
+    /// The booleans indicate whether key material and rekey inputs were present.
+    pub fn take_transient_erasure(&mut self) -> Result<(bool, bool)> {
+        let keymat = self.0.keymat_erasure.take();
+        let rekey = std::mem::take(&mut self.0.rekey_inputs_erased);
+        ensure(keymat != Some(false))?;
+        Ok((keymat == Some(true), rekey))
+    }
+    /// Verify the final authenticated close and wipe the daemon's fixed credentials.
+    /// The caller must discard this peer after this terminal operation.
+    pub fn erase_closed(&mut self) -> Result<bool> {
+        let p = &mut *self.0;
+        ensure(p.stage == Stage::Closed && p.children.is_empty())?;
+        if !(std::mem::take(&mut p.close_wiped) & std::mem::take(&mut p.authenticated_close)) {
+            return Ok(false);
+        }
+        ensure(p.c.ppk.is_none())?;
+        ensure(p.c.signing.wipe_checked() & p.c.cookie_key.wipe_checked())?;
+        Ok(true)
+    }
     /// Create a peer using the same configuration allocation as the caller.
     /// Box the configuration before populating any inline credentials.
     pub fn new(c: Box<Config>, initiator: bool) -> Result<Self> {
@@ -976,6 +1009,19 @@ impl Peer {
     pub fn established(&self) -> bool {
         self.0.established()
     }
+    /// Post-AUTH states in which a host can await or request orderly teardown.
+    pub fn authenticated(&self) -> bool {
+        matches!(
+            self.0.stage,
+            Stage::Ready
+                | Stage::Create
+                | Stage::Follow(_)
+                | Stage::RetireIke
+                | Stage::RetireChild { .. }
+                | Stage::Info(_)
+                | Stage::ReverseDelete
+        )
+    }
     pub fn spis(&self) -> (u64, u64) {
         (self.0.sa.i, self.0.sa.r)
     }
@@ -994,7 +1040,7 @@ impl Peer {
         event: Event<'_>,
         mut emit: impl FnMut(Delivery<'_>),
     ) -> Result<()> {
-        self.0.deliver(event, |action, _| {
+        self.0.deliver(event, |action, _, _| {
             emit(action);
             Ok(())
         })
@@ -1002,8 +1048,17 @@ impl Peer {
 }
 
 struct PeerState {
+    extra: Vec<TunnelPolicy>,
+    narrow: bool,
+    binding: Binding,
+    both: bool,
+    proposal: u8,
     esp_iv_policy: EspIvPolicy,
     close_pending: bool,
+    close_wiped: bool,
+    authenticated_close: bool,
+    keymat_erasure: Option<bool>,
+    rekey_inputs_erased: bool,
     missing: u8,
     successor: Option<Successor>,
     soft: Vec<u32>,
@@ -1081,8 +1136,17 @@ impl PeerState {
             ensure(!p.id.is_empty() && p.id.len() <= 64 && p.key.expose().len() >= 32)?
         }
         Ok(Box::new(Self {
+            extra: Vec::new(),
+            narrow: false,
+            binding: Binding::default(),
+            both: false,
+            proposal: 1,
             missing: 0,
             close_pending: false,
+            close_wiped: false,
+            authenticated_close: false,
+            keymat_erasure: None,
+            rekey_inputs_erased: false,
             successor: None,
             soft,
             child_limit,
@@ -1182,7 +1246,18 @@ impl PeerState {
     }
 
     fn close(&mut self, out: &mut Actions) {
+        self.close_with_reason(out, false);
+    }
+
+    fn close_with_reason(&mut self, out: &mut Actions, authenticated: bool) {
         let restart_combined_tcp = self.fallback_after_delete || self.restart_after_close;
+        let active = self.sa.keys.as_mut().is_some_and(Keys::wipe_checked);
+        let pending = self
+            .successor
+            .as_mut()
+            .is_none_or(|next| next.keys.wipe_checked());
+        self.close_wiped = active && pending;
+        self.authenticated_close = authenticated;
         self.clear_session();
         self.restart_after_close = restart_combined_tcp;
         self.close_pending = true;
@@ -1203,7 +1278,7 @@ impl PeerState {
     }
     fn handle(&mut self, event: Event<'_>) -> Result<Vec<Action>> {
         let mut actions = Vec::new();
-        self.deliver(event, |action, count| {
+        self.deliver(event, |action, count, _| {
             if actions.is_empty() {
                 actions.reserve(count);
             }
@@ -1226,9 +1301,11 @@ impl PeerState {
     fn deliver(
         &mut self,
         event: Event<'_>,
-        mut emit: impl FnMut(Delivery<'_>, usize) -> Result<()>,
+        mut emit: impl FnMut(Delivery<'_>, usize, Option<u8>) -> Result<()>,
     ) -> Result<()> {
         let DeliveryQueue { peer, out } = &mut DeliveryQueue::take(self);
+        peer.keymat_erasure = None;
+        peer.rekey_inputs_erased = false;
         let result = peer.dispatch(event, out).and_then(|()| {
             let count = out.0.len() + peer.children.len();
             for action in out.0.drain(..) {
@@ -1243,19 +1320,24 @@ impl PeerState {
                         cipher: peer.c.cipher,
                         iv: child.iv,
                         keymat: &out.1,
-                        tsi: &peer.c.tsi,
-                        tsr: &peer.c.tsr,
+                        tsi: peer.binding.pair(&peer.c, &peer.extra).0,
+                        tsr: peer.binding.pair(&peer.c, &peer.extra).1,
                     }),
                     Queued::DeleteChildren => {
                         while let Some(child) = peer.children.last() {
                             // Retain the SPI until the host callback returns.
-                            emit(Delivery::Control(Action::DeleteChildSa(child.local)), count)?;
+                            emit(
+                                Delivery::Control(Action::DeleteChildSa(child.local)),
+                                count,
+                                None,
+                            )?;
                             peer.children.pop();
                         }
                         continue;
                     }
                 };
-                emit(delivery, count)?;
+                let tunnel = matches!(delivery, Delivery::Install(_)).then_some(peer.binding.index);
+                emit(delivery, count, tunnel)?;
             }
             Ok(())
         });
@@ -1369,7 +1451,9 @@ impl PeerState {
                 self.fragments.reset();
                 self.stage = Stage::Ready
             }
-            _ if !self.initiator || self.attempt >= 5 => self.close(out),
+            _ if (!self.initiator && self.stage != Stage::ReverseDelete) || self.attempt >= 5 => {
+                self.close(out)
+            }
             _ => {
                 self.attempt += 1;
                 if self.attempt == 3 && !self.tcp {
@@ -1394,7 +1478,7 @@ impl PeerState {
         {
             return Ok(());
         }
-        if !self.initiator && matches_tag(&self.last, bytes) {
+        if !self.initiator && self.stage != Stage::ReverseDelete && matches_tag(&self.last, bytes) {
             out.cached();
             return Ok(());
         }
@@ -1402,6 +1486,12 @@ impl PeerState {
             return Ok(());
         };
         let h = m.header;
+        let reverse = h.id == 0 && h.flags & 0x28 == if self.initiator { 0 } else { 0x28 };
+        let crossing = self.stage == Stage::ReverseDelete && h.flags & 0x28 == 8 && h.id == self.id;
+        if h.exchange == 37 && (reverse || crossing) {
+            return self.terminal_exchange(&m, bytes, out);
+        }
+        ensure(self.stage != Stage::ReverseDelete)?;
         ensure(h.flags & 0x28 == if self.initiator { 32 } else { 8 } && h.id == self.id)?;
         if h.exchange == 34 {
             ensure(matches!(self.stage, Stage::Idle | Stage::Init))?;
@@ -1521,8 +1611,74 @@ impl PeerState {
             Ok(())
         }
     }
+    // RFC 7296 §§1.4.1 and 2.2. The only responder-originated request
+    // in this profile is terminal, so its independent counter starts at zero.
+    fn terminal_exchange(
+        &mut self,
+        m: &MessageView,
+        bytes: &[u8],
+        out: &mut Actions,
+    ) -> Result<()> {
+        ensure(
+            m.header.initiator == self.sa.i
+                && m.header.responder == self.sa.r
+                && m.header.responder != 0,
+        )?;
+        ensure(if self.initiator {
+            matches!(
+                self.stage,
+                Stage::Ready
+                    | Stage::Create
+                    | Stage::Follow(_)
+                    | Stage::Info(_)
+                    | Stage::RetireChild { .. }
+                    | Stage::RetireIke
+            )
+        } else {
+            self.stage == Stage::ReverseDelete
+        })?;
+        ensure(m.payloads.first().is_some_and(|x| x.kind == 46))?;
+        let (_, mut plain, inner) = self.open(m, bytes)?.ok_or(Error)?;
+        let request = m.header.flags & 32 == 0;
+        let valid = if request {
+            Payloads::parse(inner, &plain, true)
+                .is_ok_and(|p| p.len() == 1 && one(p, 42).is_ok_and(|v| v == [1, 0, 0, 0]))
+        } else {
+            inner == 0 && plain.is_empty()
+        };
+        plain.zeroize();
+        self.decrypted = plain;
+        ensure(valid)?;
+        // RFC 7296 §2.25.2: answer a crossing close, abandoning our request.
+        if request {
+            let h = Header {
+                flags: if self.initiator { 0x28 } else { 32 },
+                id: m.header.id,
+                ..self.header(37)
+            };
+            self.encode_for_header(h, 0, &[])?;
+            self.cache_staged();
+            out.cached();
+        }
+        self.close_with_reason(out, true);
+        Ok(())
+    }
+
     fn control(&mut self, cmd: Command, out: &mut Actions) -> Result<()> {
-        ensure(self.initiator)?;
+        if !self.initiator {
+            ensure(matches!(cmd, Command::Delete) && self.established())?;
+            let h = Header {
+                flags: 0,
+                id: 0,
+                ..self.header(37)
+            };
+            self.encode_for_header(h, 42, &[0, 0, 0, 8, 1, 0, 0, 0])?;
+            self.stage = Stage::ReverseDelete;
+            self.last.clear();
+            self.send_staged(out);
+            out.push(self.timer(500));
+            return Ok(());
+        }
         if self.stage == Stage::RekeyAbandoned && matches!(cmd, Command::Delete) {
             // A wire DELETE could be mistaken for retirement of a successor.
             self.close(out);
@@ -1544,6 +1700,24 @@ impl PeerState {
         }
         match cmd {
             Command::Start => Err(Error),
+            Command::DeleteSpi(local) => {
+                let remote = self
+                    .children
+                    .iter()
+                    .find(|c| c.local == local)
+                    .ok_or(Error)?
+                    .remote;
+                // Seal first so local failure leaves the active binding untouched.
+                self.seal_payloads(37, [Payload::new(42, &delete_body(local))].into_iter(), out)?;
+                self.stage = Stage::RetireChild {
+                    local,
+                    remote,
+                    rollback: true,
+                    replacement: None,
+                };
+                self.remove_child(local, out);
+                Ok(())
+            }
             Command::Ping | Command::Delete => {
                 let del = matches!(cmd, Command::Delete);
                 self.stage = Stage::Info(del);
@@ -1623,6 +1797,24 @@ impl PeerState {
             }
             _ => None,
         };
+        let index = match cmd {
+            Command::CreateTunnel(id) => {
+                ensure(
+                    usize::from(id) <= self.extra.len()
+                        && !self.children.iter().any(|x| x.binding.index == id),
+                )?;
+                id
+            }
+            Command::CreateChild if !self.extra.is_empty() => return Err(Error),
+            _ => 0,
+        };
+        self.binding = replace.map_or(
+            Binding {
+                index,
+                ..Default::default()
+            },
+            |old| old.binding,
+        );
         let policy = replace.map_or(self.esp_iv_policy, |old| EspIvPolicy::selected(old.iv));
         self.pending = Pending {
             ike,
@@ -1642,11 +1834,12 @@ impl PeerState {
             if let Some(old) = replace {
                 b.push(41, &[&[3, 4, 64, 9], &old.local.to_be_bytes()])?;
             }
-            peer.c.push_sa(b, ike, &peer.pending.local, true, policy)?;
+            peer.c
+                .push_sa(b, ike, &peer.pending.local, true, policy, 1)?;
             b.push(40, &[&peer.pending.ni])?;
             b.ke(peer.c.groups[0], &peer.offer(0)?)?;
             if !ike {
-                peer.c.selectors(b)?
+                peer.selectors(b)?
             }
             peer.seal(36, b, out)?;
             peer.stage = Stage::Create;
@@ -1672,7 +1865,7 @@ impl PeerState {
             if !peer.cookie.is_empty() {
                 b.notify(16390, &peer.cookie)?
             }
-            peer.c.push_sa(b, true, &[], true, peer.esp_iv_policy)?;
+            peer.push_init(b)?;
             b.ke(peer.c.groups[0], &peer.first_ke)?;
             b.push(
                 40,
@@ -1694,7 +1887,7 @@ impl PeerState {
                     )?;
                 }
             }
-            if peer.c.groups.len() > 1 {
+            if peer.c.groups.len() > 1 || (peer.initiator && peer.both) {
                 b.notify(16438, &[])?
             }
             if peer.c.ppk.is_some() && (peer.initiator || peer.negotiated_ppk) {
@@ -1775,11 +1968,7 @@ impl PeerState {
     ) -> Result<()> {
         let p = m.payloads;
         let h = m.header;
-        if self
-            .c
-            .check_sa(p, true, 0, true, self.esp_iv_policy, self.initiator)
-            .is_err()
-        {
+        if self.choose_init(p).is_err() {
             return self.init_error(h, wire::NotifyError::NoProposalChosen, &[], out);
         }
         if share(p, self.c.groups[0]).is_err() {
@@ -2086,9 +2275,15 @@ impl PeerState {
                 } else {
                     EspIvPolicy::selected(peer.pending.iv)
                 };
-                peer.c
-                    .push_sa(b, false, &peer.pending.local, false, policy)?;
-                peer.c.selectors(b)?;
+                peer.c.push_sa(
+                    b,
+                    false,
+                    &peer.pending.local,
+                    false,
+                    policy,
+                    if peer.initiator { 1 } else { peer.proposal },
+                )?;
+                peer.selectors(b)?;
             }
             peer.seal(35, b, out)
         })
@@ -2174,15 +2369,17 @@ impl PeerState {
                 return self.reject_auth_child(code, out);
             }
         }
-        let Ok((spi, iv)) = self
-            .c
-            .check_sa(p, false, 4, false, self.esp_iv_policy, self.initiator)
+        let Ok((spi, iv, number)) =
+            self.c
+                .check_sa(p, false, 4, false, self.esp_iv_policy, self.initiator)
         else {
             return self.reject_auth_child(wire::NotifyError::NoProposalChosen as u16, out);
         };
-        if self.c.check_ts(p).is_err() {
+        let Ok(binding) = self.select_pair(p, None) else {
             return self.reject_auth_child(wire::NotifyError::TsUnacceptable as u16, out);
-        }
+        };
+        self.binding = binding;
+        self.proposal = number;
         self.pending.remote = Bytes::from_slice(spi)?;
         self.pending.iv = iv;
         if !self.initiator {
@@ -2244,6 +2441,9 @@ impl PeerState {
         result
     }
     fn stage_encoded(&mut self, exchange: u8, inner: u8, plain: &[u8]) -> Result<()> {
+        self.encode_for_header(self.header(exchange), inner, plain)
+    }
+    fn encode_for_header(&mut self, header: Header, inner: u8, plain: &[u8]) -> Result<()> {
         let parts = wire::encrypted_parts(
             inner,
             plain,
@@ -2251,7 +2451,6 @@ impl PeerState {
             self.negotiated_frag,
         )
         .map_err(|_| Error)?;
-        let header = self.header(exchange);
         self.staging.clear();
         for (index, part) in parts.enumerate() {
             let iv = self.sa.iv.to_be_bytes();
@@ -2400,6 +2599,18 @@ impl PeerState {
                 self.next()
             }
             (Stage::Ready, 36) if !self.initiator => self.create(p, out),
+            (Stage::Create, 36)
+                if self.initiator
+                    && p.len() == 1
+                    && (note(p, 38)? == Some(&[]) || note(p, 14)? == Some(&[])) =>
+            {
+                self.private = None;
+                self.pending = Pending::default();
+                out.push(Action::Audit(Audit::ChildRejected(
+                    if note(p, 38)?.is_some() { 38 } else { 14 },
+                )));
+                self.next()
+            }
             (Stage::Create, 36) => self.create(p, out),
             (Stage::Follow(n), 44) => {
                 if !self.initiator {
@@ -2434,7 +2645,8 @@ impl PeerState {
                     self.next()?;
                     return self.retire(spi, other, None, out);
                 }
-                ensure(one(p, 42)? == delete_body(remote))?;
+                // RFC 7296 §2.25.1 permits an empty reply for an absent Child.
+                ensure((rollback && p.is_empty()) || one(p, 42)? == delete_body(remote))?;
                 if !rollback {
                     self.remove_child(local, out)
                 }
@@ -2454,7 +2666,7 @@ impl PeerState {
                 }
                 self.seal_payloads(37, std::iter::empty(), out)?;
                 if del {
-                    self.close(out)
+                    self.close_with_reason(out, true)
                 } else {
                     self.next()?
                 }
@@ -2463,7 +2675,7 @@ impl PeerState {
             Stage::Info(del) => {
                 ensure(p.is_empty())?;
                 if del {
-                    self.close(out)
+                    self.close_with_reason(out, true)
                 } else {
                     self.next()?
                 }
@@ -2599,14 +2811,18 @@ impl PeerState {
         if self.initiator && self.pending.replace.is_some() {
             policy = EspIvPolicy::selected(self.pending.iv)
         }
-        let (remote, iv) = self.c.check_sa(
+        let Ok((remote, iv, number)) = self.c.check_sa(
             p,
             ike,
             if ike { 8 } else { 4 },
             true,
             policy,
             self.initiator,
-        )?;
+        ) else {
+            ensure(!self.initiator)?;
+            self.seal_notify(36, 14, out)?;
+            return self.next();
+        };
         let remote = Bytes::from_slice(remote)?;
         let nonce = one(p, 40)?;
         ensure(
@@ -2617,7 +2833,23 @@ impl PeerState {
                 },
         )?;
         if !ike {
-            self.c.check_ts(p)?
+            let Ok(binding) = self.select_pair(p, old) else {
+                ensure(!self.initiator)?;
+                self.seal_notify(36, 38, out)?;
+                return self.next();
+            };
+            if !self.initiator
+                && !self.extra.is_empty()
+                && old.is_none()
+                && self
+                    .children
+                    .iter()
+                    .any(|x| x.binding.index == binding.index)
+            {
+                self.seal_notify(36, 38, out)?;
+                return self.next();
+            }
+            self.binding = binding;
         }
         self.with_bodies(|peer, b| {
             if peer.initiator {
@@ -2632,8 +2864,14 @@ impl PeerState {
                     local: new_spi(ike)?,
                     ..Default::default()
                 };
-                peer.c
-                    .push_sa(b, ike, &peer.pending.local, true, EspIvPolicy::selected(iv))?;
+                peer.c.push_sa(
+                    b,
+                    ike,
+                    &peer.pending.local,
+                    true,
+                    EspIvPolicy::selected(iv),
+                    number,
+                )?;
                 b.push(40, &[&peer.pending.nr])?;
             }
             peer.pending.remote = remote;
@@ -2710,7 +2948,7 @@ impl PeerState {
             };
             reply.peer.exchange_pending(n, p, b)?;
             if n == 0 && !reply.peer.pending.ike {
-                reply.peer.c.selectors(b)?;
+                reply.peer.selectors(b)?;
             }
             // Keep earlier rounds eligible for retry. Failed seals consume an IV.
             reply.peer.stage_rekey_reply(next, b)?;
@@ -2825,6 +3063,8 @@ impl PeerState {
             pending.value.secrets.as_slice(),
             &mut destination.keys,
         )?;
+        ensure(pending.value.secrets.wipe_checked())?;
+        peer.rekey_inputs_erased = true;
         drop(pending);
         peer.next()?;
         peer.stage = Stage::RetireIke;
@@ -2879,14 +3119,16 @@ impl PeerState {
             self.seal_payloads(37, std::iter::empty(), out)?
         }
         let successor = ResetOnDrop::new(&mut self.successor);
-        let next = successor.value.as_ref().ok_or(Error)?;
+        let next = successor.value.as_mut().ok_or(Error)?;
         self.transcript.clear();
         let mut active = ResetOnDrop::new(&mut self.sa);
+        ensure(active.value.keys.as_mut().is_some_and(Keys::wipe_checked))?;
         *active.value = Session::default();
         active.value.i = next.i;
         active.value.r = next.r;
         next.keys
             .copy_traffic_to(active.value.keys.insert(Keys::default()))?;
+        ensure(next.keys.wipe_checked())?;
         active.committed = true;
         self.stage = Stage::Ready;
         self.token += 1;
@@ -2927,7 +3169,12 @@ impl PeerState {
             return Ok(());
         }
         ensure(self.children.len() < self.child_limit)?;
-        self.children.push(InstalledChild { local, remote, iv });
+        self.children.push(InstalledChild {
+            local,
+            remote,
+            iv,
+            binding: self.binding,
+        });
         if let Some(previous) = old
             && !self.initiator
         {
@@ -3020,6 +3267,7 @@ impl PeerState {
     }
     fn child_delete(&mut self, p: Payloads<'_>, out: &mut Actions) -> Result<()> {
         let body = one(p, 42)?;
+        ensure(body.len() == 8 && body[..4] == [3, 4, 0, 1] && body[4..] != [0; 4])?;
         let local = if let Some((old, new)) = self.replacement {
             if body == delete_body(old.1) {
                 self.replacement = None;
@@ -3032,17 +3280,22 @@ impl PeerState {
                 return Ok(());
             }
             ensure(body == delete_body(new.1))?;
-            self.replacement = None;
             new.0
         } else {
-            self.children
+            let Some(child) = self
+                .children
                 .iter()
                 .find(|child| body == delete_body(child.remote))
-                .ok_or(Error)?
-                .local
+            else {
+                self.seal_payloads(37, std::iter::empty(), out)?;
+                return self.next();
+            };
+            child.local
         };
-        self.remove_child(local, out);
+        // Retain both the binding and previous cached reply if sealing fails.
         self.seal_payloads(37, [Payload::new(42, &delete_body(local))].into_iter(), out)?;
+        self.replacement = None;
+        self.remove_child(local, out);
         self.next()
     }
 }
@@ -3126,6 +3379,57 @@ mod peer_tests {
         assert_eq!(peer.actions.0.as_ptr(), storage);
         assert_eq!(peer.actions.0.capacity(), capacity);
         assert!(peer.actions.1.inline_is_wiped());
+    }
+
+    #[test]
+    fn child_alternatives_and_selector_bounds() {
+        let mut peer = fixture(true);
+        let (t, n) = peer.c.transforms(false, false, EspIv::Explicit);
+        let mut image = [0; 224];
+        let mut bad = t;
+        bad[0].id = 65535;
+        let mut used =
+            wire::encode_proposal_into(1, 3, &[0, 0, 1, 1], &bad[..n], true, &mut image).unwrap();
+        used += wire::encode_proposal_into(2, 3, &[0, 0, 1, 2], &t[..n], false, &mut image[used..])
+            .unwrap();
+        let mut b = Bodies::new();
+        b.push(33, &[&image[..used]]).unwrap();
+        let mut wire = [0; 256];
+        let size = wire::encode_chain_into(b.views(), &mut wire).unwrap();
+        let p = Payloads::parse(33, &wire[..size], true).unwrap();
+        assert_eq!(
+            peer.c
+                .check_sa(p, false, 4, false, EspIvPolicy::ExplicitOnly, false)
+                .unwrap(),
+            (&[0, 0, 1, 2][..], EspIv::Explicit, 2)
+        );
+        assert!(
+            peer.c
+                .check_sa(p, false, 4, false, EspIvPolicy::ExplicitOnly, true)
+                .is_err()
+        );
+        peer.narrow = true;
+        peer.c.tsi[15] = 10;
+        let mut offered = peer.c.tsi.clone();
+        offered[15] = 9;
+        b.reset();
+        b.push(44, &[&offered]).unwrap();
+        b.push(45, &[&peer.c.tsr]).unwrap();
+        let n = wire::encode_chain_into(b.views(), &mut wire).unwrap();
+        let p = Payloads::parse(44, &wire[..n], true).unwrap();
+        assert!(peer.select_pair(p, None).is_err());
+        peer.initiator = false;
+        peer.c.tsi[5] = 6;
+        let mut other = peer.c.tsr.clone();
+        other[5] = 17;
+        b.reset();
+        b.push(44, &[&offered]).unwrap();
+        b.push(45, &[&other]).unwrap();
+        let n = wire::encode_chain_into(b.views(), &mut wire).unwrap();
+        assert!(
+            peer.select_pair(Payloads::parse(44, &wire[..n], true).unwrap(), None)
+                .is_err()
+        );
     }
 
     fn fixture(i: bool) -> Box<PeerState> {

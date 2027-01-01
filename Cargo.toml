@@ -1,3 +1,9 @@
+[workspace]
+members = ["apps/usg-iped"]
+exclude = ["vendor"]
+default-members = [".", "apps/usg-iped"]
+resolver = "3"
+
 [package]
 name="usg-ipe"
 version="0.1.0"

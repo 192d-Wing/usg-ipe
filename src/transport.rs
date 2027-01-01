@@ -51,7 +51,7 @@ impl Stream {
     pub fn new(originator: bool) -> Self {
         Self {
             prefix: !originator,
-            buf: vec![],
+            buf: Vec::with_capacity(65535),
         }
     }
     pub fn feed(&mut self, mut data: &[u8], mut emit: impl FnMut(Frame<'_>)) -> Result<()> {
@@ -89,5 +89,41 @@ impl Stream {
             self.buf.clear()
         }
         Ok(())
+    }
+}
+
+impl Stream {
+    /// Maximum next read that cannot consume bytes from a second record.
+    pub fn read_limit(&self) -> usize {
+        let n = if self.prefix {
+            TCP_PREFIX.len()
+        } else if self.buf.len() < 2 {
+            2
+        } else {
+            usize::from(u16::from_be_bytes([self.buf[0], self.buf[1]]))
+        };
+        n.saturating_sub(self.buf.len())
+    }
+}
+
+impl Frame<'_> {
+    /// RFC 9329 and RFC 3948 framing into a caller-owned buffer.
+    pub fn write_into(&self, tcp: bool, out: &mut [u8]) -> Result<usize> {
+        let (data, marker) = match self {
+            Self::Ike(b) if b.len() >= 28 => (*b, 4),
+            Self::Esp(b) if b.len() >= 8 && b[..4] != [0; 4] => (*b, 0),
+            Self::Keepalive if !tcp => (&[255][..], 0),
+            _ => return Err(Error),
+        };
+        let prefix = if tcp { 2 } else { 0 };
+        let len = prefix + marker + data.len();
+        let n = u16::try_from(len).map_err(|_| Error)?;
+        let out = out.get_mut(..len).ok_or(Error)?;
+        if tcp {
+            out[..2].copy_from_slice(&n.to_be_bytes())
+        }
+        out[prefix..prefix + marker].fill(0);
+        out[prefix + marker..].copy_from_slice(data);
+        Ok(len)
     }
 }

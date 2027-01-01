@@ -1,0 +1,76 @@
+version = 1
+
+[limits]
+peers = 2
+tunnels_per_peer = 2
+child_slots = 8
+half_open = 2
+tcp_connections = 2
+queue_per_peer = 8
+buffer_bytes = 4194304
+
+[[peers]]
+id = "site1"
+role = "initiator"
+local = "192.0.2.1:4500"
+remote = "198.51.100.1:4500"
+transport = "tcp"
+local_id = "hub"
+peer_id = "branch1"
+signing_ref = "hub-signing"
+pin_ref = "branch1-pin"
+
+[[peers.tunnels]]
+id = "net1"
+interface = "tun0"
+local = "10.0.0.0/24"
+remote = "10.1.0.0/24"
+mtu = 1400
+soft_secs = 3000
+hard_secs = 3600
+soft_bytes = 100000000
+hard_bytes = 120000000
+
+[[peers.tunnels]]
+id = "net2"
+interface = "tun0"
+local = "2001:db8::/64"
+remote = "2001:db8:1::/64"
+mtu = 1400
+soft_secs = 3000
+hard_secs = 3600
+soft_bytes = 100000000
+hard_bytes = 120000000
+
+[[peers]]
+id = "site2"
+role = "responder"
+local = "192.0.2.1:4500"
+remote = "198.51.100.2:4500"
+transport = "tcp"
+local_id = "hub"
+peer_id = "branch2"
+signing_ref = "hub-signing"
+pin_ref = "branch2-pin"
+
+[[peers.tunnels]]
+id = "net1"
+interface = "tun0"
+local = "10.0.0.0/24"
+remote = "10.2.0.0/24"
+mtu = 1400
+soft_secs = 3000
+hard_secs = 3600
+soft_bytes = 100000000
+hard_bytes = 120000000
+
+[[peers.tunnels]]
+id = "net2"
+interface = "tun0"
+local = "2001:db8::/64"
+remote = "2001:db8:2::/64"
+mtu = 1400
+soft_secs = 3000
+hard_secs = 3600
+soft_bytes = 100000000
+hard_bytes = 120000000

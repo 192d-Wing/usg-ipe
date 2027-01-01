@@ -6,7 +6,13 @@ import re
 import gdb
 
 
-DISASSEMBLY = pathlib.Path("disassembly.txt").read_text()
+# Demanglers can render LLVM's ThinLTO suffix with or without parentheses.
+# Remove only that suffix and still require a unique section and call site.
+DISASSEMBLY = re.sub(
+    r"(?: \(\.llvm\.[0-9]+\)|\.llvm\.[0-9]+)(?=[>+])",
+    "",
+    pathlib.Path("disassembly.txt").read_text(),
+)
 
 
 def base_of(filename):
@@ -20,19 +26,24 @@ def base_of(filename):
 
 
 def instructions(name):
-    section, = re.findall(
+    sections = re.findall(
         r"^[0-9a-f]+ <<" + re.escape(name) + r">:\n(.*?)(?=^\s*$)",
         DISASSEMBLY,
         re.MULTILINE | re.DOTALL,
     )
+    assert len(sections) == 1, f"{name}: expected one section, found {len(sections)}"
+    section = sections[0]
     return [(int(address, 16), text) for address, text in
             re.findall(r"^ +([a-f0-9]+):([^\n]+)$", section, re.MULTILINE)]
 
 
-def call_and_return(caller, callee):
+def call_and_return(caller, *callees):
     entries = instructions(caller)
-    index, = (i for i, (_, text) in enumerate(entries)
-              if re.search(r"\b(?:bl|callq?)\s+", text) and callee in text)
+    matches = [i for i, (_, text) in enumerate(entries)
+               if re.search(r"\b(?:bl|callq?)\s+", text)
+               and any(callee in text for callee in callees)]
+    assert len(matches) == 1, f"{caller} → {callees}: expected one call, found {len(matches)}"
+    index = matches[0]
     after = entries[index + 1][0] if index + 1 < len(entries) else None
     return entries[index][0], after
 
@@ -95,7 +106,11 @@ def main():
     child_output, _ = call_and_return(child, "Schedule>::expand>")
     _, child_error = call_and_return(complete, "Schedule>::child_into>")
     child_unwind, _ = call_and_return(child, "_Unwind_Resume@plt")
-    successor_output, _ = call_and_return(complete, "Schedule>::rekey_into>")
+    # rekey_traffic_into forwards the same mutable Keys destination as
+    # rekey_into. The wrapper can remain out of line in the final ELF.
+    successor_output, _ = call_and_return(
+        complete, "Schedule>::rekey_into>", "Schedule>::rekey_traffic_into>"
+    )
 
     rekey_block, _ = call_and_return(keys_into, "Schedule>::expand>")
     _, rekey_error = call_and_return(rekey, "Schedule>::keys_into>")

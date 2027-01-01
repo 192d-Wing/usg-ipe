@@ -47,6 +47,19 @@ pub struct Keys {
     pub pr: Secret,
 }
 impl Keys {
+    pub(crate) fn wipe_checked(&mut self) -> bool {
+        let slots = [
+            &mut self.d,
+            &mut self.ei,
+            &mut self.er,
+            &mut self.pi,
+            &mut self.pr,
+        ];
+        slots
+            .into_iter()
+            .fold(true, |verified, slot| slot.wipe_checked() & verified)
+    }
+
     fn owned_output(width: usize) -> Self {
         Self {
             d: Secret::owned_output(width),

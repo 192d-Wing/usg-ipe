@@ -55,9 +55,24 @@ impl Secret {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn inline_is_wiped(&self) -> bool {
-        matches!(&self.0, SecretStorage::Inline { bytes, len: 0 } if bytes.iter().all(|&byte| byte == 0))
+        matches!(std::hint::black_box(&self.0), SecretStorage::Inline { bytes, len: 0 }
+            if bytes.iter().fold(0, |combined, byte| combined | byte) == 0)
+    }
+
+    pub(crate) fn wipe_checked(&mut self) -> bool {
+        if let SecretStorage::Heap(bytes) = &mut self.0 {
+            bytes.as_mut_slice().zeroize();
+            let wiped = std::hint::black_box(bytes.as_slice())
+                .iter()
+                .fold(0, |combined, byte| combined | byte)
+                == 0;
+            *self = Self::empty();
+            wiped
+        } else {
+            self.zeroize();
+            self.inline_is_wiped()
+        }
     }
 
     /// Wipe the previous value and borrow an allocation-free output of at most 128 bytes.

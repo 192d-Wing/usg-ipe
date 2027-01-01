@@ -726,6 +726,13 @@ impl Provider for FallbackFaultProvider {
         aad: &[u8],
         input: &[u8],
     ) -> usg_ipe::crypto::Result<Vec<u8>> {
+        if encrypt && aad.len() == 12 {
+            match self.0.take() {
+                Some(true) => panic!("synthetic ESP seal unwind"),
+                Some(false) => return Err(Error),
+                None => (),
+            }
+        }
         RustCrypto.aead(c, encrypt, key, nonce, aad, input)
     }
     fn aead_with_key_bytes(
@@ -2054,6 +2061,13 @@ fn measured_lifecycle(
 }
 
 #[test]
+fn application_suites_do_not_allocate_after_setup() {
+    for (first, extra) in [(Group::Kem1024, None), (Group::P384, Some(Group::Kem1024))] {
+        measured_lifecycle(first, extra, Scheme::Ml87, Cipher::Aes256Gcm, false, || {});
+    }
+}
+
+#[test]
 fn successful_negotiation_and_rekeys_do_not_allocate() {
     reference_lifecycle(|| {});
 }
@@ -2213,7 +2227,7 @@ pub(crate) fn reference_unwind() {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "support/stack_budget.rs"]
 mod stack_budget;
 
@@ -2262,5 +2276,527 @@ fn compatible_esp_mode_is_selected_and_retained_on_rekey() {
             assert_eq!(children.len(), 2);
             assert!(children.iter().all(|c| c.iv == expected));
         }
+    }
+}
+
+#[test]
+fn pure_1024_explicit_lifecycle() {
+    let (mut a, mut b) =
+        configured_for_scheme(vec![Group::Kem1024], false, Scheme::Ml87, |_, cfg| {
+            cfg.prf = Prf::Sha384;
+            cfg.cipher = Cipher::Aes256Gcm;
+        });
+    for peer in [&mut a, &mut b] {
+        peer.set_esp_iv_policy(EspIvPolicy::ExplicitOnly).unwrap();
+    }
+    let mut trace = Vec::new();
+    for cmd in [Command::Start, Command::RekeyChild] {
+        let children = drive(&mut a, &mut b, Event::Control(cmd), &mut trace);
+        assert_eq!(children.len(), 2);
+        assert!(
+            children
+                .iter()
+                .all(|c| c.iv == EspIv::Explicit && matches!(c.cipher, Cipher::Aes256Gcm))
+        );
+        assert!(matches_tag(
+            children[0].keymat.expose(),
+            children[1].keymat.expose()
+        ));
+    }
+    let old = a.spis();
+    drive(
+        &mut a,
+        &mut b,
+        Event::Control(Command::RekeyIke),
+        &mut trace,
+    );
+    assert_ne!(old, a.spis());
+    assert_eq!(a.spis(), b.spis());
+    assert!(a.established() && b.established());
+    // Only INIT, AUTH, CREATE_CHILD_SA and INFORMATIONAL. INIT cannot be SKF.
+    assert!(
+        trace.iter().all(
+            |&(exchange, first)| matches!(exchange, 34..=37) && (exchange != 34 || first != 53)
+        )
+    );
+    assert!(trace.iter().any(|&(exchange, _)| exchange == 34));
+}
+
+#[test]
+fn combined_tcp_record_boundaries() {
+    use usg_ipe::transport::{Frame, Stream, TCP_PREFIX};
+    for invalid in [0u8, 1] {
+        assert!(Stream::new(true).feed(&[0, invalid], |_| panic!()).is_err());
+    }
+    assert!(Stream::new(false).feed(b"BADTCP", |_| panic!()).is_err());
+    let body = [7; 28];
+    let record = Frame::Ike(&body).tcp().unwrap();
+    assert_eq!(record[..2], [0, 34]);
+    assert_eq!(record[2..6], [0; 4]);
+    let mut stream = Stream::new(false);
+    stream.feed(&TCP_PREFIX[..5], |_| panic!()).unwrap();
+    stream.feed(&TCP_PREFIX[5..], |_| panic!()).unwrap();
+    stream.feed(&record[..10], |_| panic!()).unwrap();
+    drop(stream);
+    let mut fresh = Stream::new(false);
+    fresh.feed(TCP_PREFIX, |_| panic!()).unwrap();
+    fresh.feed(&[0, 2], |_| panic!()).unwrap();
+    let mut count = 0;
+    fresh
+        .feed(&record, |f| {
+            assert_eq!(f, Frame::Ike(&body));
+            count += 1;
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn pure_does_not_retry_with_hybrid() {
+    let (mut a, mut b) = configured(vec![Group::Kem1024], false, |initiator, cfg| {
+        if !initiator {
+            cfg.groups.insert(0, Group::P384);
+        }
+    });
+    let start = a.handle(Event::Control(Command::Start)).unwrap();
+    let rejected = b
+        .handle(Event::Packet {
+            bytes: &sent(&start)[0],
+            source: "192.0.2.42:500".parse().unwrap(),
+            half_open: 0,
+        })
+        .unwrap();
+    let message = Message::parse(&sent(&rejected)[0]).unwrap();
+    assert_eq!(notification(message.payloads[0].body).unwrap().code, 14);
+    assert!(a.handle(packet(&sent(&rejected)[0])).is_err());
+    let [Action::SendPackets(_), Action::SetTimer { token, .. }] = start.as_slice() else {
+        panic!()
+    };
+    let retry = a.handle(Event::Timer(*token)).unwrap();
+    assert_eq!(sent(&retry), sent(&start));
+    assert!(!a.established() && !b.established());
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn esp_failed_seals_consume_sequence_and_retire() {
+    let (mut a, mut b) = pair(vec![Group::Kem1024], false);
+    let mut child = run(&mut a, &mut b, Command::Start)
+        .into_iter()
+        .find(|c| c.initiator)
+        .unwrap();
+    child.iv = EspIv::Explicit;
+    let spi = child.inbound;
+    let fault = std::rc::Rc::new(std::cell::Cell::new(None));
+    let mut plane = Plane::with_capacity(FallbackFaultProvider(fault.clone()), 1).unwrap();
+    plane.install(child, 0, LIMITS).unwrap();
+    let mut out = [0xa5; 68];
+    let inner = ip(1, 2);
+    fault.set(Some(false));
+    assert!(plane.protect_into(&inner, 1, &mut out).is_err());
+    assert_eq!(out, [0; 68]);
+    out.fill(0xa5);
+    fault.set(Some(true));
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        plane.protect_into(&inner, 1, &mut out)
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(out, [0; 68]);
+    assert_eq!(plane.protect_into(&inner, 1, &mut out).unwrap(), 68);
+    assert_eq!(out[4..8], 3u32.to_be_bytes());
+    assert_eq!(out[8..16], 3u64.to_be_bytes());
+    plane.apply(Action::DeleteChildSa(spi), 1, LIMITS).unwrap();
+    assert!(plane.protect_into(&inner, 1, &mut out).is_err());
+}
+
+#[cfg(test)]
+fn l2_range(first: u8, last: u8) -> Vec<u8> {
+    encode_selectors(&[Selector {
+        protocol: 0,
+        start_port: 0,
+        end_port: u16::MAX,
+        start: &[10, 1, 0, first],
+        end: &[10, 1, 0, last],
+    }])
+    .unwrap()
+}
+
+#[test]
+fn targeted_narrowing_and_spi_rekey() {
+    let (mut a, mut b) = pair(vec![Group::Kem1024], false);
+    for (peer, start, end) in [(&mut a, 1, 8), (&mut b, 4, 12)] {
+        peer.set_tunnels(
+            vec![TunnelPolicy {
+                tsi: l2_range(start, end),
+                tsr: l2_range(50, 60),
+            }],
+            true,
+        )
+        .unwrap();
+    }
+    let initial = run(&mut a, &mut b, Command::Start);
+    let spi = initial.iter().find(|c| c.initiator).unwrap().inbound;
+    assert_eq!(a.tunnel_for_spi(spi), Some(0));
+    let created = run(&mut a, &mut b, Command::CreateTunnel(1));
+    assert_eq!(created.len(), 2);
+    assert!(created.iter().all(|c| c.tsi == l2_range(4, 8)));
+    let id = created.iter().find(|c| c.initiator).unwrap().inbound;
+    assert_eq!(a.tunnel_for_spi(id), Some(1));
+    assert!(a.handle(Event::Control(Command::CreateTunnel(1))).is_err());
+    let renewed = run(&mut a, &mut b, Command::RekeySpi(id));
+    assert_eq!(renewed.len(), 2);
+    assert!(renewed.iter().all(|c| c.tsi == l2_range(4, 8)));
+    assert_eq!(a.tunnel_for_spi(id), None);
+    assert!(a.handle(Event::Control(Command::RekeySpi(id))).is_err());
+    assert_eq!(a.tunnel_for_spi(spi), Some(0));
+    for child in renewed {
+        let peer = if child.initiator { &a } else { &b };
+        assert_eq!(peer.tunnel_for_spi(child.inbound), Some(1));
+    }
+}
+
+#[test]
+fn targeted_ts_rejection_keeps_parent() {
+    for (narrow, lo) in [(false, 2), (true, 12)] {
+        let (mut a, mut b) = pair(vec![Group::Kem1024], false);
+        for (peer, start) in [(&mut a, 1), (&mut b, lo)] {
+            peer.set_tunnels(
+                vec![TunnelPolicy {
+                    tsi: l2_range(start, start + 5),
+                    tsr: l2_range(50, 60),
+                }],
+                narrow,
+            )
+            .unwrap();
+        }
+        run(&mut a, &mut b, Command::Start);
+        let request = a.handle(Event::Control(Command::CreateTunnel(1))).unwrap();
+        let reply = deliver(&mut b, &request);
+        let result = deliver(&mut a, &reply);
+        assert!(matches!(
+            &result[..],
+            [Action::Audit(Audit::ChildRejected(38))]
+        ));
+        assert!(a.established() && b.established());
+        assert_eq!(run(&mut a, &mut b, Command::RekeyChild).len(), 2);
+    }
+}
+
+#[test]
+fn ordered_negotiation_and_rekey_pin() {
+    for hybrid_only in [false, true] {
+        let (mut a, mut b) = configured(vec![Group::Kem1024], false, |i, c| {
+            if !i && hybrid_only {
+                c.groups.insert(0, Group::P384)
+            }
+        });
+        a.offer_both().unwrap();
+        if hybrid_only {
+            a.initial_hybrid_ke().unwrap();
+        } else {
+            b.offer_both().unwrap();
+        }
+        let mut trace = vec![];
+        assert_eq!(
+            drive(&mut a, &mut b, Event::Control(Command::Start), &mut trace).len(),
+            2
+        );
+        assert_eq!(trace.iter().any(|(x, _)| *x == 43), hybrid_only);
+        trace.clear();
+        drive(
+            &mut a,
+            &mut b,
+            Event::Control(Command::RekeyIke),
+            &mut trace,
+        );
+        assert_eq!(trace.iter().any(|(x, _)| *x == 44), hybrid_only);
+        let expected = if hybrid_only {
+            vec![Group::P384, Group::Kem1024]
+        } else {
+            vec![Group::Kem1024]
+        };
+        for peer in [&a, &b] {
+            assert_eq!(peer.negotiated_groups(), Some(expected.as_slice()))
+        }
+    }
+}
+
+#[test]
+fn reversed_proposals_select_pure_and_check_number() {
+    let (mut a, mut b) = configured(vec![Group::Kem1024], false, |_, c| c.half_open_limit = 2);
+    a.offer_both().unwrap();
+    b.offer_both().unwrap();
+    let request = a.handle(Event::Control(Command::Start)).unwrap();
+    let mut bytes = sent(&request)[0].clone();
+    let end = 28 + usize::from(u16::from_be_bytes([bytes[30], bytes[31]]));
+    let list = proposals(&bytes[32..end]).unwrap();
+    assert_eq!(list.len(), 2);
+    let mut first = list[1].encode(true).unwrap();
+    first[4] = 1;
+    let mut second = list[0].encode(false).unwrap();
+    second[4] = 2;
+    bytes[32..end].copy_from_slice(&[first, second].concat());
+    let response = b.handle(packet(&bytes)).unwrap();
+    let reply = &sent(&response)[0];
+    assert_eq!(reply[36], 2);
+    assert!(a.handle(packet(reply)).is_err());
+    assert_eq!(a.spis().1, 0);
+}
+
+#[test]
+fn rejection_never_enables_hybrid() {
+    let (mut a, mut b) = configured(vec![Group::Kem1024], false, |i, c| {
+        c.half_open_limit = 2;
+        if !i {
+            c.groups.insert(0, Group::P384)
+        }
+    });
+    a.offer_both().unwrap();
+    let request = a.handle(Event::Control(Command::Start)).unwrap();
+    let reply = deliver(&mut b, &request);
+    let response = &sent(&reply)[0];
+    assert_eq!(
+        notification(Message::parse(response).unwrap().payloads[0].body)
+            .unwrap()
+            .code,
+        17
+    );
+    assert!(a.handle(packet(response)).is_err());
+    assert!(a.initial_hybrid_ke().is_err());
+    let token = request
+        .iter()
+        .find_map(|act| match act {
+            Action::SetTimer { token, .. } => Some(*token),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        sent(&a.handle(Event::Timer(token)).unwrap()),
+        sent(&request)
+    );
+    assert!(a.negotiated_groups().is_none());
+}
+
+#[test]
+fn overlapping_rekeys_preserve_one_window_and_exhaust_timers() {
+    for (first, second) in [
+        (Command::RekeyChild, Command::RekeyIke),
+        (Command::RekeyIke, Command::RekeyChild),
+    ] {
+        let (mut a, mut b) = pair(vec![Group::Kem1024], false);
+        run(&mut a, &mut b, Command::Start);
+        let mut flight = a.handle(Event::Control(first)).unwrap();
+        assert!(a.handle(Event::Control(second)).is_err());
+        let wire = sent(&flight).to_vec();
+        for attempt in 0..=5 {
+            let token = flight
+                .iter()
+                .find_map(|x| match x {
+                    Action::SetTimer { token, .. } => Some(*token),
+                    _ => None,
+                })
+                .unwrap();
+            flight = a.handle(Event::Timer(token)).unwrap();
+            if attempt < 5 {
+                assert_eq!(sent(&flight), wire);
+            }
+        }
+        assert!(flight.iter().any(|a| matches!(a, Action::Closed)));
+        assert_eq!(a.spis(), (0, 0));
+    }
+}
+
+#[test]
+fn hybrid_requires_ordered_group_assignments() {
+    for variant in 0..3 {
+        let (mut a, mut b) = configured(vec![Group::P384, Group::Kem1024], false, |_, c| {
+            c.half_open_limit = 2
+        });
+        let request = a.handle(Event::Control(Command::Start)).unwrap();
+        let mut m = Message::parse(&sent(&request)[0]).unwrap();
+        let sa = m.payloads.iter_mut().find(|p| p.kind == 33).unwrap();
+        let mut offer = proposals(sa.body).unwrap().remove(0);
+        let t = &mut offer.transforms;
+        let base = t.iter().position(|x| x.kind == 4).unwrap();
+        let extra = t.iter().position(|x| x.kind == 6).unwrap();
+        match variant {
+            0 => {
+                t.remove(extra);
+            }
+            1 => {
+                t[base].id = Group::Kem1024 as u16;
+                t[extra].id = Group::P384 as u16;
+            }
+            _ => t[extra].id = u16::MAX,
+        }
+        let encoded = offer.encode(false).unwrap();
+        sa.body = &encoded;
+        let response = b.handle(packet(&m.encode().unwrap())).unwrap();
+        let notify = Message::parse(&sent(&response)[0]).unwrap();
+        assert_eq!(notification(notify.payloads[0].body).unwrap().code, 14);
+        assert!(!b.established() && b.negotiated_groups().is_none());
+        assert!(
+            response
+                .iter()
+                .all(|v| !matches!(v, Action::InstallChildSa(_)))
+        );
+    }
+}
+
+#[test]
+fn standalone_init_envelopes() {
+    use usg_ipe::transport::{Frame, TCP_PREFIX};
+    for tcp in [false, true] {
+        let (mut a, mut b) = pair(vec![Group::Kem1024], false);
+        let addr = "127.0.0.1:500".parse().unwrap();
+        for p in [&mut a, &mut b] {
+            p.endpoints(addr, addr);
+            if tcp {
+                p.use_tcp();
+            }
+            p.datagram_limit(if tcp { 576 } else { 1920 }).unwrap();
+        }
+        let request = a.handle(Event::Control(Command::Start)).unwrap();
+        let challenge = deliver(&mut b, &request);
+        let retry = deliver(&mut a, &challenge);
+        let answer = deliver(&mut b, &retry);
+        for (i, flight) in [request, challenge, retry, answer].iter().enumerate() {
+            let [p] = sent(flight) else {
+                panic!("INIT must be one packet")
+            };
+            assert_eq!(p[18], 34);
+            assert_ne!(p[16], 53);
+            let n = p.len();
+            let framed = Frame::Ike(p).tcp().unwrap().len();
+            assert_eq!(framed, n + 6);
+            let prefix = if i == 0 { TCP_PREFIX.len() } else { 0 };
+            if !tcp {
+                assert!(n <= 1920);
+            }
+            println!(
+                "tcp={tcp} flight={i} ike={n} udp_ip4={} udp_ip6={} tcp_stream={}",
+                n + 28,
+                n + 48,
+                framed + prefix
+            );
+        }
+    }
+}
+
+#[test]
+fn fragment_integrity_and_recovery() {
+    let (mut a, mut b) = pair(vec![Group::P384, Group::Kem1024], false);
+    let request = a.handle(Event::Control(Command::Start)).unwrap();
+    let challenge = deliver(&mut b, &request);
+    let retry = deliver(&mut a, &challenge);
+    let answer = deliver(&mut b, &retry);
+    let flight = deliver(&mut a, &answer);
+    let parts = sent(&flight);
+    assert!(parts.len() >= 2);
+    let mut invalid = parts[0].clone();
+    *invalid.last_mut().unwrap() ^= 1;
+    assert!(b.handle(packet(&invalid)).is_err());
+    assert!(!b.established());
+    for piece in parts[1..].iter().rev() {
+        let actions = b.handle(packet(piece)).unwrap();
+        assert!(
+            actions
+                .iter()
+                .all(|x| matches!(x, Action::SetFragmentTimer { .. }))
+        );
+        assert!(b.handle(packet(piece)).unwrap().is_empty());
+    }
+    let response = b.handle(packet(&parts[0])).unwrap();
+    assert_eq!(sent(&response)[0][18], 43);
+}
+
+#[test]
+fn targeted_delete_retry_and_absent_child() {
+    for missing in [false, true] {
+        let fault = std::rc::Rc::new(std::cell::Cell::new(None));
+        let (mut a, mut b) = configured(vec![Group::Kem1024], false, |initiator, c| {
+            if !initiator {
+                c.provider = Box::new(FallbackFaultProvider(fault.clone()));
+            }
+        });
+        let first = run(&mut a, &mut b, Command::Start);
+        let second = run(&mut a, &mut b, Command::CreateChild);
+        let local = second.iter().find(|v| v.initiator).unwrap().inbound;
+        let remote = second.iter().find(|v| !v.initiator).unwrap().inbound;
+        if missing {
+            b.handle(Event::Lifetime(Expiry::Hard(remote))).unwrap();
+        }
+        let request = a.handle(Event::Control(Command::DeleteSpi(local))).unwrap();
+        assert!(a.tunnel_for_spi(local).is_none());
+        fault.set(Some(false));
+        assert!(b.handle(packet(&sent(&request)[0])).is_err());
+        assert_eq!(b.tunnel_for_spi(remote).is_none(), missing);
+        let response = deliver(&mut b, &request);
+        assert!(b.tunnel_for_spi(remote).is_none());
+        assert_eq!(sent(&response), sent(&deliver(&mut b, &request)));
+        deliver(&mut a, &response);
+        run(&mut a, &mut b, Command::Ping);
+        for child in first {
+            let peer = if child.initiator { &a } else { &b };
+            assert_eq!(peer.tunnel_for_spi(child.inbound), Some(0));
+        }
+    }
+}
+
+#[test]
+fn responder_shutdown_has_independent_request_counter() {
+    for busy in [false, true] {
+        let (mut a, mut b) = pair(vec![Group::Kem1024], false);
+        run(&mut a, &mut b, Command::Start);
+        if busy {
+            a.handle(Event::Control(Command::RekeyChild)).unwrap();
+        }
+        let request = b.handle(Event::Control(Command::Delete)).unwrap();
+        let wire = &sent(&request)[0];
+        assert_eq!(&wire[18..24], &[37, 0, 0, 0, 0, 0]);
+        let mut bad = wire.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(a.handle(packet(&bad)).is_err());
+        assert!(a.authenticated());
+        let reply = deliver(&mut a, &request);
+        assert_eq!(&sent(&reply)[0][18..24], &[37, 40, 0, 0, 0, 0]);
+        let done = deliver(&mut b, &reply);
+        for actions in [&reply, &done] {
+            assert!(actions.iter().any(|x| matches!(x, Action::Closed)));
+            assert!(
+                actions
+                    .iter()
+                    .any(|x| matches!(x, Action::DeleteChildSa(_)))
+            );
+        }
+        assert_eq!((a.spis(), b.spis()), ((0, 0), (0, 0)));
+    }
+}
+
+#[test]
+fn crossing_terminal_requests_reply_in_both_directions() {
+    for reverse_first in [true, false] {
+        let (mut a, mut b) = pair(vec![Group::Kem1024], false);
+        run(&mut a, &mut b, Command::Start);
+        let left = a.handle(Event::Control(Command::Delete)).unwrap();
+        let right = b.handle(Event::Control(Command::Delete)).unwrap();
+        let (ra, rb) = if reverse_first {
+            (deliver(&mut a, &right), deliver(&mut b, &left))
+        } else {
+            let response = deliver(&mut b, &left);
+            (deliver(&mut a, &right), response)
+        };
+        for (request, response, flags) in [(&left, &rb, 32), (&right, &ra, 40)] {
+            let packet = &sent(response)[0];
+            assert_eq!(packet[19], flags);
+            assert_eq!(packet[20..24], sent(request)[0][20..24]);
+            assert!(response.iter().any(|x| matches!(x, Action::Closed)));
+            assert!(
+                !response
+                    .iter()
+                    .any(|x| matches!(x, Action::SetTimer { .. }))
+            );
+        }
+        assert_eq!((a.spis(), b.spis()), ((0, 0), (0, 0)));
     }
 }

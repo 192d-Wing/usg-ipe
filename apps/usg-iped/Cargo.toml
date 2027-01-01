@@ -1,0 +1,17 @@
+[package]
+name = "usg-iped"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+zeroize = "1.9"
+usg-ipe = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(chacha20_backend, values("sse2"))'] }

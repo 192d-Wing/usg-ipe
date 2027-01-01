@@ -1,0 +1,200 @@
+name: L5 A4 native Linux assurance
+on:
+  workflow_call:
+    inputs:
+      arm64_only:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(inputs.arm64_only && '["arm64"]' || '["sse2","avx512","arm64"]') }}
+    runs-on: ${{ matrix.profile == 'arm64' && 'ubuntu-24.04-arm' || matrix.profile == 'avx512' && (vars.E1B_AVX512_RUNNER || 'ubuntu-24.04') || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.0
+      PROFILE: ${{ matrix.profile }}
+      RUNTIME_PIN: ${{ matrix.profile == 'arm64' && 'apps/usg-iped/packaging/runtime/linux-arm64-static.json' || 'apps/usg-iped/packaging/runtime/ubuntu-24.04-x86_64.json' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check native CPU and prepare toolchain
+        id: prepare
+        run: |
+          set -euo pipefail
+          if [[ "$PROFILE" == arm64 ]]; then
+            test "$(uname -sm)" = 'Linux aarch64'
+          else
+            test "$(uname -sm)" = 'Linux x86_64'
+          fi
+          lscpu
+          if [[ "$PROFILE" == avx512 ]]; then
+            grep -wq avx512f /proc/cpuinfo || { echo "Runner lacks AVX-512F"; exit 1; }
+          fi
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          if [[ "$PROFILE" == arm64 ]]; then rustup target add aarch64-unknown-linux-musl; fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm gdb iproute2 iputils-ping nftables
+          cargo fetch --locked
+      - name: Locked gates
+        run: |
+          set -euo pipefail
+          if [[ "$PROFILE" == sse2 ]]; then export RUSTFLAGS='--cfg chacha20_backend="sse2"'; fi
+          cargo fmt --all -- --check
+          cargo clippy --workspace --locked --offline --all-targets -- -D warnings
+          cargo test --workspace --locked --offline --release
+          sh ci/l5-acceptance.sh
+      - name: Verify the packaged daemon and record loaded runtime
+        run: |
+          set -euo pipefail
+          target=x86_64-unknown-linux-gnu
+          if [[ "$PROFILE" == arm64 ]]; then
+            target=aarch64-unknown-linux-musl
+            export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+          else
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc
+          fi
+          mkdir -p evidence
+          python3 apps/usg-iped/packaging/package.py build "$PROFILE" evidence/daemon | tee evidence/daemon-build.txt
+          pin=$(sha256sum evidence/daemon/public | cut -d ' ' -f 1)
+          if [[ "$PROFILE" == arm64 ]]; then
+            # The verifier checks that this ELF has no loader or shared libraries.
+            printf '{}\n' >evidence/observed-runtime.json
+          else
+            python3 ci/local-runtime-inventory.py evidence/daemon/usg-iped >evidence/observed-runtime.json
+          fi
+          python3 apps/usg-iped/packaging/package.py verify "$PROFILE" evidence/daemon "$pin" "$RUNTIME_PIN"
+          cargo build --locked --offline --profile production --target "$target" -p usg-iped --example supervised
+          lab=$(mktemp -d)
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          core_pattern=$(cat /proc/sys/kernel/core_pattern)
+          cleanup() {
+            local result=$?
+            if ! printf '%s\n' "$core_pattern" | sudo tee /proc/sys/kernel/core_pattern >/dev/null ||
+                [[ $(cat /proc/sys/kernel/core_pattern) != "$core_pattern" ]]; then
+              result=1
+            fi
+            rm -rf -- "$lab"
+            return "$result"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          printf '%s\n' '/run/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null
+          test "$(cat /proc/sys/kernel/core_pattern)" = '/run/core.%p'
+          install -m 755 evidence/daemon/usg-iped target/"$target"/production/examples/supervised "$lab/"
+          install -m 644 evidence/daemon/example.toml "$lab/"
+          cmp evidence/daemon/usg-iped "$lab/usg-iped"
+          if ! test -c /dev/net/tun; then sudo modprobe tun; fi
+          test -c /dev/net/tun
+          fixture=$PWD/apps/usg-iped/tests/service.sh
+          (cd "$lab" && sh "$fixture" ABRT) | tee evidence/daemon-service.txt
+          grep -Fx "PASS pure Child rekey cleared both fixed key slots and salts on the third daemon" evidence/daemon-service.txt
+          grep -Fx "PASS mixed Child rekey cleared both fixed key slots and salts on the third daemon" evidence/daemon-service.txt
+          grep -F "PASS ABRT wait status, no core, no graceful erasure claim" evidence/daemon-service.txt
+          grep -Fx "PASS hard expiry erased both Child SAs before forwarding stopped" evidence/daemon-service.txt
+          for suite in pure mixed; do
+            grep -Fx "PASS $suite borrowed KEYMAT and IKE rekey input owners were erased" evidence/daemon-service.txt
+            grep -Fx "PASS $suite IKE retirement erased the old and staged key slots" evidence/daemon-service.txt
+            grep -Fx "PASS $suite graceful teardown erased IKE and Child keys and fixed credentials" evidence/daemon-service.txt
+          done
+          python3 apps/usg-iped/packaging/package.py verify "$PROFILE" evidence/daemon "$pin" "$RUNTIME_PIN"
+      - name: Run the linked library erasure witness
+        id: rekey
+        if: always() && steps.prepare.outcome == 'success'
+        run: |
+          set -euo pipefail
+          if [[ "$PROFILE" == arm64 ]]; then
+            test "$(uname -sm)" = 'Linux aarch64'
+          else
+            test "$(uname -sm)" = 'Linux x86_64'
+          fi
+          if [[ "$PROFILE" == avx512 ]]; then
+            grep -wq avx512f /proc/cpuinfo
+            export E1B_REKEY_REQUIRE_AVX512=1
+          elif [[ "$PROFILE" == sse2 ]]; then
+            export RUSTFLAGS='--cfg chacha20_backend="sse2"'
+          fi
+          bash ci/package-linux-x86_64.sh evidence/linked "$(uname -m)-unknown-linux-gnu"
+          cd evidence/linked
+          sha256sum --check SHA256SUMS
+          ulimit -c 0
+          LD_LIBRARY_PATH="$PWD" gdb -nx -batch -ex 'set python print-stack full' -x rekey-erasure-check.py --args ./host-keymat-check rekey-erasure-witness 2>&1 | tee erasure-result.txt
+      - name: Verify transitive unwind on the same linked artifacts
+        if: always() && steps.rekey.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          cd evidence/linked
+          sha256sum --check SHA256SUMS
+          ulimit -c 0
+          LD_LIBRARY_PATH="$PWD" gdb -nx -batch -ex 'set python print-stack full' -x transitive-unwind-check.py --args ./host-keymat-check transitive-unwind 2>&1 | tee transitive-unwind-result.txt
+      - name: Bundle the exact qualified daemon
+        run: |
+          set -euo pipefail
+          cp "$RUNTIME_PIN" evidence/runtime-pin.json
+          cd evidence
+          tar -czf "daemon-$PROFILE.tar.gz" daemon observed-runtime.json runtime-pin.json daemon-service.txt linked/{build.txt,SHA256SUMS,unwind-runtime.txt,erasure-result.txt,transitive-unwind-result.txt}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: l5-a4-${{ matrix.profile }}-${{ github.run_attempt }}
+          path: |
+            evidence/daemon-${{ matrix.profile }}.tar.gz
+            evidence/daemon-build.txt
+            evidence/daemon-service.txt
+            evidence/daemon/manifest.json
+            evidence/daemon/public
+            evidence/daemon/signature
+            evidence/observed-runtime.json
+            evidence/linked/build.txt
+            evidence/linked/SHA256SUMS
+            evidence/linked/unwind-runtime.txt
+            evidence/linked/erasure-result.txt
+            evidence/linked/transitive-unwind-result.txt
+  attest-daemon:
+    needs: native
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: l5-a4-arm64-${{ github.run_attempt }}
+          path: verified/arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: '!inputs.arm64_only'
+        with:
+          name: l5-a4-avx512-${{ github.run_attempt }}
+          path: verified/avx512
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: '!inputs.arm64_only'
+        with:
+          name: l5-a4-sse2-${{ github.run_attempt }}
+          path: verified/sse2
+      - name: Enumerate the qualified subjects
+        id: subjects
+        env:
+          ARM64_ONLY: ${{ inputs.arm64_only }}
+        run: |
+          set -euo pipefail
+          files=(verified/arm64/daemon-arm64.tar.gz)
+          if [[ "$ARM64_ONLY" != true ]]; then
+            files+=(verified/avx512/daemon-avx512.tar.gz verified/sse2/daemon-sse2.tar.gz)
+          fi
+          for file in "${files[@]}"; do test -s "$file"; done
+          {
+            echo 'paths<<EOF'
+            printf '%s\n' "${files[@]}"
+            echo EOF
+          } >>"$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: ${{ steps.subjects.outputs.paths }}
+          create-storage-record: false

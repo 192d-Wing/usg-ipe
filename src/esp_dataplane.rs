@@ -112,25 +112,20 @@ fn u16_at(b: &[u8], i: usize) -> u16 {
 }
 fn flow(ip: &[u8]) -> Result<Flow<'_>> {
     let (from, to, proto, next, body) = match ip.first().ok_or(Error)? >> 4 {
-        4 if ip.len() >= 20
+        4 if ip[0] == 0x45
+            && ip.len() >= 20
             && u16_at(ip, 2) as usize == ip.len()
-            && u16_at(ip, 6) & 0x3fff == 0 =>
+            && u16_at(ip, 6) & 0xbfff == 0
+            && !matches!(ip[9], 50 | 51) =>
         {
-            let off = (ip[0] & 15) as usize * 4;
-            if off < 20 {
-                return Err(Error);
-            }
-            (
-                &ip[12..16],
-                &ip[16..20],
-                ip[9],
-                4,
-                ip.get(off..).ok_or(Error)?,
-            )
+            (&ip[12..16], &ip[16..20], ip[9], 4, &ip[20..])
         }
         6 if ip.len() >= 40
             && u16_at(ip, 4) as usize + 40 == ip.len()
-            && !matches!(ip[6], 0 | 43 | 44 | 60) =>
+            && !matches!(
+                ip[6],
+                0 | 43 | 44 | 50 | 51 | 60 | 135 | 139 | 140 | 253 | 254
+            ) =>
         {
             (&ip[8..24], &ip[24..40], ip[6], 41, &ip[40..])
         }
@@ -251,6 +246,38 @@ fn rank(ts: &[PolicySelector], ip: &[u8], proto: u8, port: Option<u16>) -> Optio
         })
         .max()
 }
+/// A single, oriented selector pair for pre-encryption routing.
+/// Uses the same packet validation and port semantics as the SAD.
+pub struct PacketPolicy(PolicySelector, PolicySelector);
+impl PacketPolicy {
+    pub fn new(source: &[u8], destination: &[u8]) -> Result<Self> {
+        fn single(bytes: &[u8]) -> Result<PolicySelector> {
+            let set = SelectorSet::compile(bytes)?;
+            let [s] = set.as_slice() else {
+                return Err(Error);
+            };
+            Ok(*s)
+        }
+        Ok(Self(single(source)?, single(destination)?))
+    }
+    pub fn permits(&self, packet: &[u8], outbound: bool) -> bool {
+        let Ok(f) = flow(packet) else { return false };
+        let (a, b) = if outbound {
+            (&self.0, &self.1)
+        } else {
+            (&self.1, &self.0)
+        };
+        rank(
+            std::slice::from_ref(a),
+            f.from,
+            f.proto,
+            f.ports.map(|p| p.0),
+        )
+        .is_some()
+            && rank(std::slice::from_ref(b), f.to, f.proto, f.ports.map(|p| p.1)).is_some()
+    }
+}
+
 impl Sa {
     fn policy(&self, f: &Flow, tx: bool) -> Option<(u32, u32, u32, u64)> {
         let (src, dst) = if tx {
@@ -304,6 +331,15 @@ impl Sa {
         Ok(())
     }
 }
+/// Snapshot of one active Child in a session. Re-select after any SAD mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outbound {
+    pub tunnel: u8,
+    pub inbound: u32,
+    pub outbound: u32,
+    pub generation: u64,
+}
+
 pub struct Plane<P = RustCrypto> {
     provider: P,
     sad: Vec<Option<Sa>>,
@@ -352,16 +388,35 @@ impl<P: Provider> Plane<P> {
                 sa.active = true;
                 Ok(())
             }
-            Action::DeleteChildSa(spi) => {
-                if let Ok(index) = self.lookup(spi) {
-                    self.remove_at(index);
-                }
-                Ok(())
-            }
+            Action::DeleteChildSa(spi) => self.retire_child(spi).map(|_| ()),
             _ => Err(Error),
         }
     }
-    fn remove_at(&mut self, index: usize) {
+    /// Wipe an installed Child and verify its owned inline storage before reuse.
+    /// Returns false if the SPI was already absent.
+    pub fn retire_child(&mut self, spi: u32) -> Result<bool> {
+        let Ok(index) = self.lookup(spi) else {
+            return Ok(false);
+        };
+        let slot = self.remove_at(index);
+        let sa = self.sad[slot].as_ref().ok_or(Error)?;
+        if Self::slot_is_wiped(sa) {
+            Ok(true)
+        } else {
+            Err(Error)
+        }
+    }
+    fn slot_is_wiped(sa: &Sa) -> bool {
+        [&sa.send, &sa.recv]
+            .iter()
+            .all(|key| key.key.inline_is_wiped() && **std::hint::black_box(&key.salt) == [0; 4])
+    }
+
+    /// Check that no installed Child remains and every previously used slot is wiped.
+    pub fn is_erased(&self) -> bool {
+        self.ordered.is_empty() && self.sad.iter().flatten().all(Self::slot_is_wiped)
+    }
+    fn remove_at(&mut self, index: usize) -> usize {
         let (_, slot) = self.ordered.remove(index);
         if let Some(sa) = self.sad[slot].as_mut() {
             // Keep the original key fields initialized and wiped in the free slot.
@@ -370,6 +425,7 @@ impl<P: Provider> Plane<P> {
             sa.active = false;
             sa.inbound = 0;
         }
+        slot
     }
     /// Stage a Child SA directly from borrowed IKE delivery.
     pub fn stage(&mut self, child: ChildInstall<'_>, now: u64, limits: Limits) -> Result<()> {
@@ -459,14 +515,22 @@ impl<P: Provider> Plane<P> {
         self.poll_with(now, |expiry| events.push(expiry));
         events
     }
-    pub fn poll_with(&mut self, now: u64, mut emit: impl FnMut(Expiry)) {
+    pub fn poll_with(&mut self, now: u64, emit: impl FnMut(Expiry)) {
+        let _ = self.poll_checked_with(now, emit);
+    }
+
+    /// Emit a hard expiration only after the retired storage passes its wipe check.
+    pub fn poll_checked_with(&mut self, now: u64, mut emit: impl FnMut(Expiry)) -> Result<()> {
         let mut index = 0;
         while let Some(&(spi, slot)) = self.ordered.get(index) {
             let Some(sa) = self.sad[slot].as_mut() else {
                 break;
             };
             if sa.expired(now) {
-                self.remove_at(index);
+                let slot = self.remove_at(index);
+                if !Self::slot_is_wiped(self.sad[slot].as_ref().ok_or(Error)?) {
+                    return Err(Error);
+                }
                 emit(Expiry::Hard(spi));
                 continue;
             }
@@ -479,6 +543,7 @@ impl<P: Provider> Plane<P> {
             }
             index += 1;
         }
+        Ok(())
     }
     pub fn protect(&mut self, ip: &[u8], now: u64) -> Result<Vec<u8>> {
         let mut packet = Zeroizing::new(vec![0; protected_len(ip.len())? + EXPLICIT_IV]);
@@ -491,13 +556,63 @@ impl<P: Provider> Plane<P> {
     /// A buffer of `ip.len() + 37` bytes fits either IV mode.
     /// After output starts, an error or unwind wipes the used region.
     pub fn protect_into(&mut self, ip: &[u8], now: u64, output: &mut [u8]) -> Result<usize> {
+        self.protect_into_matching(ip, now, output, |_| true)
+    }
+
+    /// Resolve matching active SAs within one host routing domain.
+    /// The owner maps local SPIs to policy IDs, excluding other interfaces.
+    /// Distinct matching policies fail closed. During rekey the newest
+    /// activated generation wins. Never fall back on an expired winner.
+    pub fn select_outbound(
+        &self,
+        ip: &[u8],
+        now: u64,
+        owner: impl Fn(u32) -> Option<u8>,
+    ) -> Result<Outbound> {
+        let f = flow(ip)?;
+        let mut chosen: Option<(u8, &Sa)> = None;
+        for s in self.sad.iter().flatten().filter(|s| s.active) {
+            let Some(id) = owner(s.inbound) else { continue };
+            if s.policy(&f, true).is_none() {
+                continue;
+            }
+            if let Some((prior, old)) = chosen {
+                if prior != id {
+                    return Err(Error);
+                }
+                if old.order > s.order {
+                    continue;
+                }
+            }
+            chosen = Some((id, s));
+        }
+        let (tunnel, sa) = chosen.ok_or(Error)?;
+        if sa.expired(now) {
+            return Err(Error);
+        }
+        Ok(Outbound {
+            tunnel,
+            inbound: sa.inbound,
+            outbound: sa.outbound,
+            generation: sa.order,
+        })
+    }
+
+    /// Restrict candidate SAs by local inbound SPI before charging bytes or sequence numbers.
+    pub fn protect_into_matching(
+        &mut self,
+        ip: &[u8],
+        now: u64,
+        output: &mut [u8],
+        eligible: impl Fn(u32) -> bool,
+    ) -> Result<usize> {
         let base_length = protected_len(ip.len())?;
         let f = flow(ip)?;
         let s = self
             .sad
             .iter_mut()
             .flatten()
-            .filter(|s| s.active)
+            .filter(|s| s.active && eligible(s.inbound))
             .filter_map(|s| Some((s.policy(&f, true)?, s)))
             .max_by_key(|x| x.0)
             .ok_or(Error)?
@@ -622,3 +737,7 @@ mod tests {
         assert!(w.candidate(u32::MAX).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "esp_lifecycle_tests.rs"]
+mod lifecycle;
