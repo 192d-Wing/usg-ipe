@@ -85,8 +85,8 @@ jobs:
           trap cleanup EXIT
           trap 'exit 130' INT
           trap 'exit 143' TERM
-          printf '%s\n' '/run/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null
-          test "$(cat /proc/sys/kernel/core_pattern)" = '/run/core.%p'
+          printf '%s\n' '/run/ipe-cores/core.%p' | sudo tee /proc/sys/kernel/core_pattern >/dev/null
+          test "$(cat /proc/sys/kernel/core_pattern)" = '/run/ipe-cores/core.%p'
           install -m 755 evidence/daemon/usg-iped target/"$target"/production/examples/supervised "$lab/"
           install -m 644 evidence/daemon/example.toml "$lab/"
           cmp evidence/daemon/usg-iped "$lab/usg-iped"

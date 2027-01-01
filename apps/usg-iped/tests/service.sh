@@ -8,9 +8,11 @@ user=$1
 group=$2
 forced_signal=$3
 mount -t tmpfs -o mode=755,size=4m,nosuid,nodev,noexec tmpfs /run
-install -d -o "$user" -m 700 /run/credentials/usg-iped
+install -d -o "$user" -m 700 /run/credentials/usg-iped /run/ipe-cores
 as_user() { setpriv --reuid="$user" --regid="$group" --clear-groups "$@"; }
 as_user "$exe" lab-keys
+as_user touch /run/ipe-cores/write-control
+rm /run/ipe-cores/write-control
 mount --bind /run/credentials /run/credentials
 mount -o remount,bind,ro,nosuid,nodev,noexec /run/credentials
 ip netns add left
@@ -74,7 +76,7 @@ for phase in crash restart expiry; do
         if wait "$l"; then exit 1; fi
         case "$forced_signal" in KILL) expected_signal=9;; ABRT) expected_signal=6;; esac
         grep -Fxq "signal=$expected_signal core=false" left/termination
-        test -z "$(find /run -name "core.*" -print -quit)"
+        test -z "$(find /run/ipe-cores -name "core.*" -print -quit)"
         if grep -q "category=session direction=local outcome=erased" left/events; then exit 1; fi
         echo "PASS $forced_signal wait status, no core, no graceful erasure claim; live daemon denied core limits and blocked SIGUSR1"
         for target in 10.1.0.1 2001:db8:1::1;do
