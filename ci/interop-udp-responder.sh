@@ -6,19 +6,23 @@ test "$#" = 3
 daemon=$(realpath "$1")
 provision=$(realpath "$2")
 fixture=$(realpath "$3")
-lab=$(mktemp -d /dev/shm/ipe-interop.XXXXXXXX)
-chmod 755 "$lab"
+root_lab=$(mktemp -d /dev/shm/ipe-interop.XXXXXXXX)
+lab=$root_lab/work
+sudo chown root:root "$root_lab"
+sudo chmod 755 "$root_lab"
+sudo install -d -o "$(id -u)" -g "$(id -g)" -m 755 "$lab"
+sudo install -d -o root -g root -m 755 "$root_lab/control"
 ns=ipe-responder-$$
 peer=ipe-initiator-$$
 supervisor=
 cleanup() {
     if [[ -n "$supervisor" ]]; then
-        if [[ -s "$lab/pid" ]]; then sudo kill -TERM "$(cat "$lab/pid")" 2>/dev/null || true; fi
+        if [[ -s "$root_lab/control/pid" ]]; then sudo kill -TERM "$(cat "$root_lab/control/pid")" 2>/dev/null || true; fi
         wait "$supervisor" || true
     fi
     docker rm -f "$peer" >/dev/null 2>&1 || true
     sudo ip netns del "$ns" 2>/dev/null || true
-    sudo rm -rf "$lab"
+    sudo rm -rf "$root_lab"
 }
 trap cleanup EXIT
 image=alpine@sha256:2dea97a48e36f00d50cb2bb9dda99384da355affd1e2041e85dcf20321d9cc83
@@ -164,7 +168,7 @@ done
 cat "$lab/load"
 grep -F 'loaded connection' "$lab/load"
 start() {
-    rm -f "$lab/pid" "$lab/events"
+    sudo rm -f "$root_lab/control/pid" "$root_lab/control/events"
     sudo ip netns exec "$ns" unshare --mount --propagation private bash -euc '
         cd "$1"
         mount -t tmpfs -o mode=755,nosuid,nodev,noexec tmpfs /run
@@ -175,13 +179,13 @@ start() {
     ' sh "$lab" "$fixture" "$(id -u)" "$(id -g)" &
     supervisor=$!
     for _ in {1..20}; do
-        if test -s "$lab/pid" && test -f "$lab/events"; then sleep .5; return; fi
+        if test -s "$root_lab/control/pid" && test -f "$root_lab/control/events"; then sleep .5; return; fi
         sleep .25
     done
     return 1
 }
 stop() {
-    sudo kill -TERM "$(cat "$lab/pid")"
+    sudo kill -TERM "$(cat "$root_lab/control/pid")"
     wait "$supervisor"
     supervisor=
 }
@@ -189,21 +193,33 @@ traffic() {
     docker exec "$peer" ping -I 10.80.0.2 -c 1 -W 2 10.80.0.1 >/dev/null
     sudo ip netns exec "$ns" ping -I 10.80.0.1 -c 1 -W 2 10.80.0.2 >/dev/null
 }
+zero_sas() {
+    local count
+    count=$(docker exec "$peer" ip xfrm state count)
+    grep -Eq '^[[:space:]]*SAD count 0[[:space:]]*$' <<<"$count"
+}
+await_event() {
+    for _ in {1..30}; do
+        if grep -Fq "$1" "$root_lab/control/events"; then break; fi
+        sleep .25
+    done
+    grep -F "$1" "$root_lab/control/events"
+}
 start
 if ctl --initiate --child tunnel --timeout 12 >"$lab/wrong-result" 2>&1; then
     exit 1
 fi
 cat "$lab/wrong-result"
 grep -F 'AUTHENTICATION_FAILED' "$lab/wrong-result"
-grep -F 'category=authentication direction=in outcome=rejected' "$lab/events"
-test "$(docker exec "$peer" ip xfrm state count)" -eq 0
-if grep -Fq 'category=child direction=local outcome=active' "$lab/events"; then exit 1; fi
+await_event 'category=authentication direction=in outcome=rejected'
+zero_sas
+if grep -Fq 'category=child direction=local outcome=active' "$root_lab/control/events"; then exit 1; fi
 echo 'PASS wrong pin rejected with AUTHENTICATION_FAILED and zero Child SAs'
 stop
 sed -i 's/pin_ref = "wrong-pin"/pin_ref = "peer-pin"/' "$lab/service.toml"
 start
 ctl --initiate --child tunnel --timeout 12
-grep -F 'category=child direction=local outcome=active' "$lab/events"
+await_event 'category=child direction=local outcome=active'
 traffic
 for direction in in out; do
     counter=$(sudo ip netns exec "$ns" nft list counter inet ipe "udp_esp_$direction")
@@ -212,29 +228,21 @@ done
 echo 'PASS authenticated pure UDP tunnel with bidirectional protected traffic'
 ctl --rekey --child tunnel
 for _ in {1..30}; do
-    if [[ $(grep -c 'category=child direction=local outcome=active' "$lab/events") -ge 2 ]] &&
-        grep -Fq 'category=child direction=local outcome=erased' "$lab/events"; then break; fi
+    if [[ $(grep -c 'category=child direction=local outcome=active' "$root_lab/control/events") -ge 2 ]] &&
+        grep -Fq 'category=child direction=local outcome=erased' "$root_lab/control/events"; then break; fi
     sleep .25
 done
-test "$(grep -c 'category=child direction=local outcome=active' "$lab/events")" -ge 2
-grep -F 'category=child direction=local outcome=erased' "$lab/events"
+test "$(grep -c 'category=child direction=local outcome=active' "$root_lab/control/events")" -ge 2
+grep -F 'category=child direction=local outcome=erased' "$root_lab/control/events"
 traffic
 echo 'PASS independent initiator Child rekey and bidirectional traffic'
 ctl --rekey --ike pq
-for _ in {1..30}; do
-    if grep -Fq 'category=ike direction=local outcome=rotated' "$lab/events"; then break; fi
-    sleep .25
-done
-grep -F 'category=ike direction=local outcome=rotated' "$lab/events"
+await_event 'category=ike direction=local outcome=rotated'
 traffic
 echo 'PASS independent initiator IKE rekey and bidirectional traffic'
 ctl --terminate --ike pq --timeout 10
-for _ in {1..30}; do
-    if grep -Fq 'category=session direction=local outcome=erased' "$lab/events"; then break; fi
-    sleep .25
-done
-test "$(docker exec "$peer" ip xfrm state count)" -eq 0
-grep -F 'category=session direction=local outcome=erased' "$lab/events"
+zero_sas
+await_event 'category=session direction=local outcome=erased'
 if sudo ip netns exec "$ns" ping -I 10.80.0.1 -c 1 -W 1 10.80.0.2 >/dev/null; then exit 1; fi
 stop
 echo 'PASS authenticated deletion and zero peer Child SAs'

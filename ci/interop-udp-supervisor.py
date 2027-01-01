@@ -49,9 +49,9 @@ def main():
     os.close(tun)
     for descriptor in (ike, floated, direct, broker):
         descriptor.close()
-    Path("pid").write_text(str(child.pid))
+    Path("../control/pid").write_text(str(child.pid))
     control.settimeout(0.2)
-    with Path("events").open("wb", buffering=0) as events:
+    with Path("../control/events").open("wb", buffering=0) as events:
         for _ in range(2000):
             try:
                 record = control.recv(192)
