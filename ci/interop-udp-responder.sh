@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Disposable GitHub Linux runner only. The peer runs with its own network namespace.
+set -euo pipefail
+test "$RUNNER_ENVIRONMENT" = github-hosted
+test "$#" = 3
+daemon=$(realpath "$1")
+provision=$(realpath "$2")
+fixture=$(realpath "$3")
+lab=$(mktemp -d /dev/shm/ipe-interop.XXXXXXXX)
+chmod 755 "$lab"
+ns=ipe-responder-$$
+peer=ipe-initiator-$$
+supervisor=
+cleanup() {
+    if [[ -n "$supervisor" ]]; then
+        if [[ -s "$lab/pid" ]]; then sudo kill -TERM "$(cat "$lab/pid")" 2>/dev/null || true; fi
+        wait "$supervisor" || true
+    fi
+    docker rm -f "$peer" >/dev/null 2>&1 || true
+    sudo ip netns del "$ns" 2>/dev/null || true
+    sudo rm -rf "$lab"
+}
+trap cleanup EXIT
+image=alpine:3.23
+docker pull "$image" >/dev/null
+image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
+printf 'Peer base %s\n' "$image"
+docker run -d --name "$peer" --cap-add NET_ADMIN "$image" sleep 300 >/dev/null
+docker exec "$peer" apk add --no-progress strongswan openssl iproute2 iputils >/dev/null
+docker exec "$peer" apk info -v strongswan openssl
+docker network disconnect bridge "$peer"
+sudo ip netns add "$ns"
+sudo ip link add ipe-r type veth peer name ipe-i
+sudo ip link set ipe-r netns "$ns"
+sudo ip link set ipe-i netns "$(docker inspect --format '{{.State.Pid}}' "$peer")"
+sudo ip -n "$ns" link set lo up
+sudo ip -n "$ns" addr add 192.0.2.1/24 dev ipe-r
+sudo ip -n "$ns" link set ipe-r mtu 3000 up
+docker exec "$peer" ip addr add 192.0.2.2/24 dev ipe-i
+docker exec "$peer" ip link set ipe-i mtu 3000 up
+docker exec "$peer" ip addr add 10.80.0.2/32 dev lo
+docker exec "$peer" ip route add 10.80.0.1/32 dev ipe-i src 10.80.0.2
+sudo ip netns exec "$ns" ip tuntap add dev tun0 mode tun
+sudo ip -n "$ns" addr add 10.80.0.1/32 dev tun0
+sudo ip -n "$ns" link set tun0 mtu 1400 up
+sudo ip -n "$ns" route add 10.80.0.2/32 dev tun0 src 10.80.0.1
+sudo ip -n "$ns" route add blackhole 10.80.0.0/24
+docker exec "$peer" sh -euc '
+    umask 077
+    mkdir -p /etc/swanctl/private /etc/swanctl/pubkey
+    openssl genpkey -algorithm ML-DSA-87 -out /etc/swanctl/private/initiator.pem
+    openssl pkey -in /etc/swanctl/private/initiator.pem -pubout -outform DER -out /tmp/initiator.der
+'
+mkdir "$lab"/{daemon,wrong,credentials}
+"$provision" provision "$lab/daemon"
+"$provision" provision "$lab/wrong"
+docker cp "$lab/daemon/local.der" "$peer:/etc/swanctl/pubkey/responder.der"
+docker cp "$peer:/tmp/initiator.der" "$lab/initiator.der"
+python3 - "$lab" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[1])
+prefix = bytes.fromhex("30820a32300b060960864801650304031303820a2100")
+for name, path in (("peer-pin", root / "initiator.der"), ("wrong-pin", root / "wrong/local.der")):
+    der = path.read_bytes()
+    if len(der) != len(prefix) + 2592 or not der.startswith(prefix):
+        raise SystemExit("unexpected ML-DSA-87 SPKI")
+    (root / "credentials" / name).write_bytes(der[len(prefix):])
+PY
+install -m 400 "$lab/daemon/local.seed" "$lab/credentials/local-seed"
+chmod 400 "$lab"/credentials/*
+chmod 700 "$lab/credentials"
+# The executable resides outside the scratch tmpfs, which may have noexec.
+ln -s "$daemon" "$lab/usg-iped"
+sha256sum "$daemon"
+cat >"$lab/service.toml" <<'TOML'
+version = 1
+[limits]
+peers = 1
+tunnels_per_peer = 1
+child_slots = 2
+half_open = 1
+tcp_connections = 1
+queue_per_peer = 8
+buffer_bytes = 4194304
+
+[[peers]]
+id = "initiator"
+role = "responder"
+local = "192.0.2.1:500"
+remote = "192.0.2.2:500"
+transport = "udp"
+udp_budget = 2048
+local_id = "peer"
+peer_id = "ipe"
+signing_ref = "local-seed"
+pin_ref = "wrong-pin"
+
+[[peers.tunnels]]
+id = "test"
+interface = "tun0"
+local = "10.80.0.1/32"
+remote = "10.80.0.2/32"
+mtu = 1400
+soft_secs = 300
+hard_secs = 600
+soft_bytes = 100000000
+hard_bytes = 120000000
+TOML
+cat <<'CONF' | docker exec -i "$peer" sh -c 'cat >/etc/swanctl/swanctl.conf'
+connections {
+  pq {
+    version = 2
+    local_addrs = 192.0.2.2
+    remote_addrs = 192.0.2.1
+    proposals = aes256gcm16-prfsha384-mlkem1024
+    fragmentation = yes
+    encap = yes
+    mobike = no
+    send_cert = never
+    reauth_time = 0s
+    rekey_time = 0s
+    local {
+      auth = pubkey
+      id = "@#697065"
+    }
+    remote {
+      auth = pubkey
+      id = "@#70656572"
+      pubkeys = responder.der
+    }
+    children {
+      tunnel {
+        local_ts = 10.80.0.2/32
+        remote_ts = 10.80.0.1/32
+        esp_proposals = aes256gcm16-mlkem1024-esn
+        rekey_time = 0s
+      }
+    }
+  }
+}
+CONF
+docker exec -d "$peer" /usr/lib/strongswan/charon
+ctl() { docker exec "$peer" swanctl "$@"; }
+for _ in {1..30}; do
+    if ctl --load-all >"$lab/load" 2>&1; then break; fi
+    sleep 1
+done
+cat "$lab/load"
+grep -F 'loaded connection' "$lab/load"
+start() {
+    rm -f "$lab/pid" "$lab/events"
+    sudo ip netns exec "$ns" unshare --mount --propagation private bash -euc '
+        cd "$1"
+        mount -t tmpfs -o mode=755,nosuid,nodev,noexec tmpfs /run
+        mkdir -p /run/credentials/usg-iped
+        mount --bind credentials /run/credentials/usg-iped
+        mount -o remount,bind,ro,nosuid,nodev,noexec /run/credentials/usg-iped
+        exec python3 "$2" "$3" "$4"
+    ' sh "$lab" "$fixture" "$(id -u)" "$(id -g)" &
+    supervisor=$!
+    for _ in {1..20}; do
+        if test -s "$lab/pid" && test -f "$lab/events"; then sleep .5; return; fi
+        sleep .25
+    done
+    return 1
+}
+stop() {
+    sudo kill -TERM "$(cat "$lab/pid")"
+    wait "$supervisor"
+    supervisor=
+}
+traffic() {
+    docker exec "$peer" ping -I 10.80.0.2 -c 1 -W 2 10.80.0.1 >/dev/null
+    sudo ip netns exec "$ns" ping -I 10.80.0.1 -c 1 -W 2 10.80.0.2 >/dev/null
+}
+start
+if ctl --initiate --child tunnel --timeout 12 >"$lab/wrong-result" 2>&1; then
+    exit 1
+fi
+cat "$lab/wrong-result"
+grep -F 'AUTHENTICATION_FAILED' "$lab/wrong-result"
+grep -F 'category=authentication direction=in outcome=rejected' "$lab/events"
+test "$(docker exec "$peer" ip xfrm state count)" -eq 0
+if grep -Fq 'category=child direction=local outcome=active' "$lab/events"; then exit 1; fi
+echo 'PASS wrong pin rejected with AUTHENTICATION_FAILED and zero Child SAs'
+stop
+sed -i 's/pin_ref = "wrong-pin"/pin_ref = "peer-pin"/' "$lab/service.toml"
+start
+ctl --initiate --child tunnel --timeout 12
+grep -F 'category=child direction=local outcome=active' "$lab/events"
+traffic
+echo 'PASS authenticated pure UDP tunnel with bidirectional protected traffic'
+ctl --rekey --child tunnel
+for _ in {1..30}; do
+    if [[ $(grep -c 'category=child direction=local outcome=active' "$lab/events") -ge 2 ]] &&
+        grep -Fq 'category=child direction=local outcome=erased' "$lab/events"; then break; fi
+    sleep .25
+done
+test "$(grep -c 'category=child direction=local outcome=active' "$lab/events")" -ge 2
+grep -F 'category=child direction=local outcome=erased' "$lab/events"
+traffic
+echo 'PASS independent initiator Child rekey and bidirectional traffic'
+ctl --rekey --ike pq
+for _ in {1..30}; do
+    if grep -Fq 'category=ike direction=local outcome=rotated' "$lab/events"; then break; fi
+    sleep .25
+done
+grep -F 'category=ike direction=local outcome=rotated' "$lab/events"
+traffic
+echo 'PASS independent initiator IKE rekey and bidirectional traffic'
+ctl --terminate --ike pq --timeout 10
+test "$(docker exec "$peer" ip xfrm state count)" -eq 0
+grep -F 'category=session direction=local outcome=erased' "$lab/events"
+stop
+echo 'PASS authenticated deletion and zero peer Child SAs'
+sha256sum "$daemon"
