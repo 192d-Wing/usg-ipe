@@ -145,7 +145,9 @@ jobs:
           set -euo pipefail
           cp "$RUNTIME_PIN" evidence/runtime-pin.json
           cd evidence
-          tar -czf "daemon-$PROFILE.tar.gz" daemon observed-runtime.json runtime-pin.json daemon-service.txt daemon-fault-unwind-static.txt linked/{build.txt,SHA256SUMS,unwind-runtime.txt,erasure-result.txt,transitive-unwind-result.txt}
+          interop=()
+          if [[ "$PROFILE" == arm64 ]]; then interop+=(daemon-udp-interop.txt); fi
+          tar -czf "daemon-$PROFILE.tar.gz" daemon observed-runtime.json runtime-pin.json daemon-service.txt daemon-fault-unwind-static.txt linked/{build.txt,SHA256SUMS,unwind-runtime.txt,erasure-result.txt,transitive-unwind-result.txt} "${interop[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

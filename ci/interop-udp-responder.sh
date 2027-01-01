@@ -21,18 +21,19 @@ cleanup() {
     sudo rm -rf "$lab"
 }
 trap cleanup EXIT
-image=alpine:3.23
+image=alpine@sha256:2dea97a48e36f00d50cb2bb9dda99384da355affd1e2041e85dcf20321d9cc83
 docker pull "$image" >/dev/null
 image=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
 printf 'Peer base %s\n' "$image"
 docker run -d --name "$peer" --cap-add NET_ADMIN "$image" sleep 300 >/dev/null
-docker exec "$peer" apk add --no-progress strongswan openssl iproute2 iputils >/dev/null
+docker exec "$peer" apk add --no-progress strongswan=6.2.0-r1 openssl iproute2 iputils >/dev/null
 docker exec "$peer" apk info -v strongswan openssl
 docker network disconnect bridge "$peer"
 sudo ip netns add "$ns"
 sudo ip link add ipe-r type veth peer name ipe-i
 sudo ip link set ipe-r netns "$ns"
-sudo ip link set ipe-i netns "$(docker inspect --format '{{.State.Pid}}' "$peer")"
+peer_pid=$(docker inspect --format '{{.State.Pid}}' "$peer")
+sudo ip link set ipe-i netns "$peer_pid"
 sudo ip -n "$ns" link set lo up
 sudo ip -n "$ns" addr add 192.0.2.1/24 dev ipe-r
 sudo ip -n "$ns" link set ipe-r mtu 3000 up
@@ -45,6 +46,13 @@ sudo ip -n "$ns" addr add 10.80.0.1/32 dev tun0
 sudo ip -n "$ns" link set tun0 mtu 1400 up
 sudo ip -n "$ns" route add 10.80.0.2/32 dev tun0 src 10.80.0.1
 sudo ip -n "$ns" route add blackhole 10.80.0.0/24
+sudo ip netns exec "$ns" nft add table inet ipe
+sudo ip netns exec "$ns" nft 'add chain inet ipe input { type filter hook input priority filter; policy accept; }'
+sudo ip netns exec "$ns" nft 'add rule inet ipe input iifname "ipe-r" ip daddr 10.80.0.0/24 counter drop'
+sudo nsenter -t "$peer_pid" -n nft add table inet ipe
+sudo nsenter -t "$peer_pid" -n nft 'add chain inet ipe input { type filter hook input priority filter; policy accept; }'
+sudo nsenter -t "$peer_pid" -n nft 'add rule inet ipe input ip daddr 10.80.0.2 ipsec in reqid 23 accept'
+sudo nsenter -t "$peer_pid" -n nft 'add rule inet ipe input iifname "ipe-i" ip daddr 10.80.0.0/24 counter drop'
 docker exec "$peer" sh -euc '
     umask 077
     mkdir -p /etc/swanctl/private /etc/swanctl/pubkey
@@ -131,6 +139,7 @@ connections {
     }
     children {
       tunnel {
+        reqid = 23
         local_ts = 10.80.0.2/32
         remote_ts = 10.80.0.1/32
         esp_proposals = aes256gcm16-mlkem1024-esn
@@ -210,8 +219,13 @@ grep -F 'category=ike direction=local outcome=rotated' "$lab/events"
 traffic
 echo 'PASS independent initiator IKE rekey and bidirectional traffic'
 ctl --terminate --ike pq --timeout 10
+for _ in {1..30}; do
+    if grep -Fq 'category=session direction=local outcome=erased' "$lab/events"; then break; fi
+    sleep .25
+done
 test "$(docker exec "$peer" ip xfrm state count)" -eq 0
 grep -F 'category=session direction=local outcome=erased' "$lab/events"
+if sudo ip netns exec "$ns" ping -I 10.80.0.1 -c 1 -W 1 10.80.0.2 >/dev/null; then exit 1; fi
 stop
 echo 'PASS authenticated deletion and zero peer Child SAs'
 sha256sum "$daemon"
