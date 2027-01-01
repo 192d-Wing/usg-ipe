@@ -2,7 +2,7 @@
 //! This profile only supports AEAD. SK_ai and SK_ar are zero-length.
 use crate::crypto::{Error, Prf, Provider, ResetOnDrop, Result, Secret};
 use hmac::digest::block_api::secret_bytes;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const MAX_KEX_INPUTS: usize = 8;
 
@@ -131,7 +131,11 @@ impl Schedule<'_> {
             secret_bytes::copy(chunk, &next.expose()[..chunk.len()]);
             std::mem::swap(&mut previous, &mut next);
         }
-        Ok(())
+        if previous.wipe_checked() & next.wipe_checked() {
+            Ok(())
+        } else {
+            Err(Error)
+        }
     }
     #[inline(never)]
     fn keys_into(&self, skeyseed: &Secret, output: &mut Keys, include_auth: bool) -> Result<()> {
@@ -162,7 +166,16 @@ impl Schedule<'_> {
             );
             secret_bytes::copy(output.pr.schedule_output(w)?, &b[traffic_len + w..]);
         }
-        Ok(())
+        block.as_mut_slice().zeroize();
+        if std::hint::black_box(block.as_slice())
+            .iter()
+            .fold(0, |bits, byte| bits | byte)
+            == 0
+        {
+            Ok(())
+        } else {
+            Err(Error)
+        }
     }
     pub fn initial(&self, shared: &Secret) -> Result<Keys> {
         let mut output = Keys::owned_output(self.width());
@@ -266,7 +279,12 @@ impl Schedule<'_> {
         let seed = self.followup_seed(secrets)?;
         let mut skeyseed = Secret::empty();
         self.checked_prf(old_prf, old_d.expose(), &seed, &mut skeyseed)?;
-        self.keys_into(&skeyseed, output, include_auth)
+        self.keys_into(&skeyseed, output, include_auth)?;
+        if skeyseed.wipe_checked() {
+            Ok(())
+        } else {
+            Err(Error)
+        }
     }
     pub fn child(&self, d: &Secret, secrets: KexInputs) -> Result<Secret> {
         let mut output = Secret::owned_output(72);

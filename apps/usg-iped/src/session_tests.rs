@@ -502,6 +502,7 @@ fn bounded_stall_and_live_sibling() {
     l.pump(1, 0);
     assert!(!l.a.send(x, |_| false).unwrap());
     assert!(l.a.entry(u).unwrap().peer.established());
+    assert_eq!(l.a.audit(u).unwrap(), (Some(Audit::ChildKeymatErased), 0));
     assert_eq!(l.a.audit(u).unwrap(), (Some(Audit::ChildActivated), 0));
     l.pump(1, MAX_BLOCKED_MS - 1);
     assert_eq!(l.a.step(MAX_BLOCKED_MS), Err("blocked output expired"));
@@ -529,6 +530,7 @@ fn fragmented_hybrid_and_real_fragment_deadline() {
     assert_eq!(timer.due, 10_000);
     l.pump(0, timer.due);
     assert!(l.b.entry(y).unwrap().host.fragment.is_none());
+    assert_eq!(l.b.audit(y).unwrap(), (Some(Audit::ChildKeymatErased), 0));
     assert_eq!(l.b.audit(y).unwrap(), (Some(Audit::ChildActivated), 0));
     assert_eq!(l.b.audit(y).unwrap(), (None, 0));
     l.esp();
