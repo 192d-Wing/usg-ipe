@@ -42,6 +42,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.l5_a4_native
     permissions:
       contents: read
+      actions: read
       id-token: write
       attestations: write
     uses: ./.github/workflows/l5-a4-native.yml
