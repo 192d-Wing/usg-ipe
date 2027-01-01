@@ -9,7 +9,6 @@ fixture=$(realpath "$3")
 profile=$4
 transport=udp
 if [[ "$#" == 5 ]]; then
-    test "$profile" = pure
     adapter=$(realpath "$5")
     transport=tcp
 fi
