@@ -163,23 +163,24 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
       id-token: write
       attestations: write
     steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: l5-a4-arm64-${{ github.run_attempt }}
-          path: verified/arm64
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: '!inputs.arm64_only'
-        with:
-          name: l5-a4-avx512-${{ github.run_attempt }}
-          path: verified/avx512
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        if: '!inputs.arm64_only'
-        with:
-          name: l5-a4-sse2-${{ github.run_attempt }}
-          path: verified/sse2
+      - name: Download the latest completed profile artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARM64_ONLY: ${{ inputs.arm64_only }}
+        run: |
+          set -euo pipefail
+          profiles=(arm64)
+          if [[ "$ARM64_ONLY" != true ]]; then profiles+=(avx512 sse2); fi
+          names=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --paginate --jq '.artifacts[] | select(.expired == false) | .name')
+          for profile in "${profiles[@]}"; do
+            name=$(printf '%s\n' "$names" | grep -E "^l5-a4-$profile-[0-9]+$" | sort -t- -k4,4nr | head -n1)
+            test -n "$name"
+            gh -R "$GITHUB_REPOSITORY" run download "$GITHUB_RUN_ID" --name "$name" --dir "verified/$profile"
+          done
       - name: Enumerate the qualified subjects
         id: subjects
         env:
