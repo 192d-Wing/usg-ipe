@@ -49,6 +49,11 @@ sudo ip -n "$ns" route add blackhole 10.80.0.0/24
 sudo ip netns exec "$ns" nft add table inet ipe
 sudo ip netns exec "$ns" nft 'add chain inet ipe input { type filter hook input priority filter; policy accept; }'
 sudo ip netns exec "$ns" nft 'add rule inet ipe input iifname "ipe-r" ip daddr 10.80.0.0/24 counter drop'
+sudo ip netns exec "$ns" nft 'add counter inet ipe udp_esp_in'
+sudo ip netns exec "$ns" nft 'add rule inet ipe input iifname "ipe-r" udp dport 4500 @th,64,32 != 0 counter name udp_esp_in'
+sudo ip netns exec "$ns" nft 'add chain inet ipe output { type filter hook output priority filter; policy accept; }'
+sudo ip netns exec "$ns" nft 'add counter inet ipe udp_esp_out'
+sudo ip netns exec "$ns" nft 'add rule inet ipe output oifname "ipe-r" udp dport 4500 @th,64,32 != 0 counter name udp_esp_out'
 sudo nsenter -t "$peer_pid" -n nft add table inet ipe
 sudo nsenter -t "$peer_pid" -n nft 'add chain inet ipe input { type filter hook input priority filter; policy accept; }'
 sudo nsenter -t "$peer_pid" -n nft 'add rule inet ipe input ip daddr 10.80.0.2 ipsec in reqid 23 accept'
@@ -199,6 +204,9 @@ start
 ctl --initiate --child tunnel --timeout 12
 grep -F 'category=child direction=local outcome=active' "$lab/events"
 traffic
+for direction in in out; do
+    sudo ip netns exec "$ns" nft list counter inet ipe "udp_esp_$direction" | grep -Eq 'packets [1-9][0-9]*'
+done
 echo 'PASS authenticated pure UDP tunnel with bidirectional protected traffic'
 ctl --rekey --child tunnel
 for _ in {1..30}; do

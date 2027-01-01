@@ -13,8 +13,11 @@ PEER = "192.0.2.2"
 
 def connected(kind, protocol, port):
     descriptor = socket.socket(socket.AF_INET, kind, protocol)
-    descriptor.bind((LOCAL, port))
+    if kind != socket.SOCK_RAW:
+        descriptor.bind((LOCAL, port))
     descriptor.connect((PEER, port))
+    if descriptor.getsockname()[0] != LOCAL or descriptor.getpeername()[0] != PEER:
+        raise RuntimeError("fixture socket endpoints did not match")
     return descriptor
 
 
@@ -24,7 +27,7 @@ def main():
         raise ValueError("daemon requires a non-root identity")
     ike = connected(socket.SOCK_DGRAM, socket.IPPROTO_UDP, 500)
     floated = connected(socket.SOCK_DGRAM, socket.IPPROTO_UDP, 4500)
-    direct = connected(socket.SOCK_RAW, 50, 0)
+    direct = connected(socket.SOCK_RAW, 50, 50)
     tun = os.open("/dev/net/tun", os.O_RDWR | os.O_CLOEXEC)
     fcntl.ioctl(tun, 0x400454CA, struct.pack("16sH22x", b"tun0", 0x1001))
     control, broker = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
