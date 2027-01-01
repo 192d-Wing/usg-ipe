@@ -62,13 +62,13 @@ docker exec "$peer" sh -euc '
     umask 077
     mkdir -p /etc/swanctl/private /etc/swanctl/pubkey
     openssl genpkey -algorithm ML-DSA-87 -out /etc/swanctl/private/initiator.pem
-    openssl pkey -in /etc/swanctl/private/initiator.pem -pubout -outform DER -out /tmp/initiator.der
+    openssl pkey -in /etc/swanctl/private/initiator.pem -pubout -outform DER -out /etc/swanctl/pubkey/initiator.der
 '
 mkdir "$lab"/{daemon,wrong,credentials}
 "$provision" provision "$lab/daemon"
 "$provision" provision "$lab/wrong"
 docker cp "$lab/daemon/local.der" "$peer:/etc/swanctl/pubkey/responder.der"
-docker cp "$peer:/tmp/initiator.der" "$lab/initiator.der"
+docker cp "$peer:/etc/swanctl/pubkey/initiator.der" "$lab/initiator.der"
 python3 - "$lab" <<'PY'
 from pathlib import Path
 import sys
@@ -136,6 +136,7 @@ connections {
     local {
       auth = pubkey
       id = "@#697065"
+      pubkeys = initiator.der
     }
     remote {
       auth = pubkey
@@ -205,7 +206,8 @@ ctl --initiate --child tunnel --timeout 12
 grep -F 'category=child direction=local outcome=active' "$lab/events"
 traffic
 for direction in in out; do
-    sudo ip netns exec "$ns" nft list counter inet ipe "udp_esp_$direction" | grep -Eq 'packets [1-9][0-9]*'
+    counter=$(sudo ip netns exec "$ns" nft list counter inet ipe "udp_esp_$direction")
+    grep -Eq 'packets [1-9][0-9]*' <<<"$counter"
 done
 echo 'PASS authenticated pure UDP tunnel with bidirectional protected traffic'
 ctl --rekey --child tunnel
