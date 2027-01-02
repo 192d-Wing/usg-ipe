@@ -126,8 +126,8 @@ fn label(s: &str) -> bool {
 
 impl Limits {
     // Additional space for the boxed peer, transcript, fragment/retry caches,
-    // configuration and metadata (including two 64 KiB TCP candidate buffers
-    // in the 2 MiB allowance), plus a selector-rich SAD per generation.
+    // configuration and metadata (including about 320 KiB of TCP candidate
+    // framing and fragment buffers in the 2 MiB allowance), plus a selector-rich SAD per generation.
     fn entry_budget(&self) -> u64 {
         (6 + u64::from(self.queue_per_peer)) * 65536
             + (2 << 20)

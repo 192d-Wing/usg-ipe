@@ -328,6 +328,7 @@ if [[ "$transport" == tcp && "$profile" == pure ]]; then
     ctl --rekey --ike pq &
     rekey_pid=$!
     wait_count 'TCP fixture withheld the final protected IKE fragment' 1 "$lab/tcp-counts"
+    sleep .25
     test "$(grep -Fc 'category=binding direction=local outcome=resumed' "$events")" -eq 1
     rm "$lab/hold-final"
     wait "$rekey_pid"

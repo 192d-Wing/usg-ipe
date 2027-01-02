@@ -280,7 +280,11 @@ impl Link {
             return Ok(());
         }
         // Finish a partially written record before changing the send path.
-        if self.tx.offset != 0 {
+        let entry = r.entry(self.key)?;
+        if self.tx.offset != 0
+            || !entry.input.packets.is_empty()
+            || !entry.host.output.ends.is_empty()
+        {
             self.candidate = Some(candidate);
             return Ok(());
         }
@@ -330,6 +334,15 @@ impl Link {
         }
         let displaced = std::mem::replace(&mut self.sockets, Sockets::Tcp(candidate.socket));
         let parser = std::mem::replace(&mut self.stream, candidate.parser);
+        let entry = r.entry(self.key)?;
+        let previous_deadline = entry.host.fragment.take().map(|timer| timer.due);
+        entry.host.fragment = entry
+            .peer
+            .switch_tcp_fragments(&mut candidate.proof)
+            .map(|token| Timer {
+                token,
+                due: candidate.fragment_due.unwrap_or(ms),
+            });
         if !self.detached
             && let Sockets::Tcp(socket) = displaced
         {
@@ -338,18 +351,15 @@ impl Link {
                 parser,
                 tx: candidate.tx,
                 since: None,
-                proof: TcpPathProof::default(),
-                fragment_due: None,
+                proof: candidate.proof,
+                fragment_due: previous_deadline,
             });
         }
         self.tx.bytes.clear();
         self.tx.offset = 0;
         self.detached = false;
         self.path_changes = self.path_changes.saturating_add(1);
-        let entry = r.entry(self.key)?;
         entry.detached = false;
-        entry.peer.discard_tcp_fragments();
-        entry.host.fragment = None;
         if entry.host.output.since.is_some() {
             entry.host.output.since = Some(ms);
         }

@@ -1054,6 +1054,24 @@ impl Peer {
         self.0.fragments.reset();
     }
 
+    /// Move authenticated fragment assemblies with their streams. A partial
+    /// message becoming active receives a fresh timer generation.
+    pub fn switch_tcp_fragments(&mut self, alternate: &mut TcpPathProof) -> Option<u64> {
+        let peer = &mut self.0;
+        if alternate.fragments.is_none() && peer.fragments.header.is_some() {
+            alternate.fragments = Some(Box::new(Fragments::new()));
+        }
+        if let Some(fragments) = &mut alternate.fragments {
+            std::mem::swap(&mut peer.fragments, fragments.as_mut());
+        }
+        if peer.fragments.header.is_some() {
+            peer.fragment_token = peer.fragment_token.wrapping_add(1);
+            Some(peer.fragment_token)
+        } else {
+            None
+        }
+    }
+
     /// Answer an exact duplicate on a probationary TCP socket without moving
     /// the send path or advancing the receive window.
     pub fn tcp_reconnect_cached_response(&self, bytes: &[u8]) -> Option<&[u8]> {
