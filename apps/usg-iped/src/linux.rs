@@ -573,6 +573,7 @@ fn poll_links(
             report(r, link, channel)
         }
         let was_connected = link.connected();
+        let path_changes = link.path_changes();
         if link.poll(r).is_ok() {
             if was_connected && !link.connected() {
                 if forwarding {
@@ -580,7 +581,7 @@ fn poll_links(
                 } else {
                     eprintln!("outer binding detached");
                 }
-            } else if !was_connected && link.connected() && forwarding {
+            } else if path_changes != link.path_changes() && forwarding {
                 event(channel, link.correlation(), "binding", "local", "resumed");
             }
             continue;

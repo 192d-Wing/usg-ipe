@@ -6,6 +6,7 @@ use std::{
 };
 use usg_ipe::{
     crypto::Secret,
+    ike_fsm::TcpPathProof,
     transport::{Frame, Stream, TCP_PREFIX, udp4500},
 };
 
@@ -133,7 +134,9 @@ struct Candidate {
     socket: TcpStream,
     parser: Stream,
     tx: Pending,
-    since: u64,
+    since: Option<u64>,
+    proof: TcpPathProof,
+    fragment_due: Option<u64>,
 }
 
 /// A slot owns the SAs. TCP parsers and pending record offsets belong to a socket.
@@ -149,8 +152,9 @@ pub struct Link {
     rotated: u64,
     next_keepalive: u64,
     authenticated: bool,
-    detached: Option<u64>,
+    detached: bool,
     candidate: Option<Candidate>,
+    path_changes: u64,
     next_tunnel: u8,
     pub accepted_esp: u64,
 }
@@ -209,8 +213,9 @@ impl Link {
             rotated: ms,
             next_keepalive: ms.saturating_add(20_000),
             authenticated: false,
-            detached: None,
+            detached: false,
             candidate: None,
+            path_changes: 0,
             next_tunnel: 1,
             accepted_esp: 0,
         })
@@ -223,7 +228,11 @@ impl Link {
     }
 
     pub fn connected(&self) -> bool {
-        self.detached.is_none()
+        !self.detached
+    }
+
+    pub fn path_changes(&self) -> u64 {
+        self.path_changes
     }
 
     pub fn offer_resume(&mut self, r: &mut Registry, socket: TcpStream) -> Check<()> {
@@ -243,7 +252,9 @@ impl Link {
         self.candidate = Some(Candidate {
             socket,
             parser: Stream::new(false),
-            since: r.now_ms,
+            since: Some(r.now_ms),
+            proof: TcpPathProof::default(),
+            fragment_due: None,
             tx: Pending {
                 bytes: buffer(PACKET)?,
                 offset: 0,
@@ -258,7 +269,19 @@ impl Link {
             return Ok(());
         };
         let ms = r.now_ms;
-        if ms.saturating_sub(candidate.since) >= CANDIDATE_TIMEOUT {
+        if candidate.fragment_due.is_some_and(|due| ms >= due) {
+            candidate.proof = TcpPathProof::default();
+            candidate.fragment_due = None;
+        }
+        if candidate
+            .since
+            .is_some_and(|since| ms.saturating_sub(since) >= CANDIDATE_TIMEOUT)
+        {
+            return Ok(());
+        }
+        // Finish a partially written record before changing the send path.
+        if self.tx.offset != 0 {
+            self.candidate = Some(candidate);
             return Ok(());
         }
         if candidate.tx.flush(&mut candidate.socket, ms).is_err() {
@@ -288,26 +311,45 @@ impl Link {
                     accepted: &mut self.accepted_esp,
                     ms,
                 };
-                proof = observer.resume(frame, &candidate.socket, &mut candidate.tx);
+                proof = observer.resume(frame, &mut candidate.proof, &mut candidate.tx);
             })
             .is_err()
         {
             return Ok(());
         }
         if !proof? {
+            if candidate.proof.assembling() {
+                candidate
+                    .fragment_due
+                    .get_or_insert(ms.saturating_add(CANDIDATE_TIMEOUT));
+            } else {
+                candidate.fragment_due = None;
+            }
             self.candidate = Some(candidate);
             return Ok(());
         }
-        if let Sockets::Tcp(old) = &self.sockets {
-            let _ = old.shutdown(std::net::Shutdown::Both);
+        let displaced = std::mem::replace(&mut self.sockets, Sockets::Tcp(candidate.socket));
+        let parser = std::mem::replace(&mut self.stream, candidate.parser);
+        if !self.detached
+            && let Sockets::Tcp(socket) = displaced
+        {
+            self.candidate = Some(Candidate {
+                socket,
+                parser,
+                tx: candidate.tx,
+                since: None,
+                proof: TcpPathProof::default(),
+                fragment_due: None,
+            });
         }
-        self.sockets = Sockets::Tcp(candidate.socket);
-        self.stream = candidate.parser;
         self.tx.bytes.clear();
         self.tx.offset = 0;
-        self.detached = None;
+        self.detached = false;
+        self.path_changes = self.path_changes.saturating_add(1);
         let entry = r.entry(self.key)?;
         entry.detached = false;
+        entry.peer.discard_tcp_fragments();
+        entry.host.fragment = None;
         if entry.host.output.since.is_some() {
             entry.host.output.since = Some(ms);
         }
@@ -334,12 +376,8 @@ impl Link {
             return Ok(());
         }
         self.authenticated |= e.peer.established();
-        if let Some(since) = self.detached {
-            return if e.host.closed || ms.saturating_sub(since) >= TIMEOUT {
-                Err(CLOSED)
-            } else {
-                Ok(())
-            };
+        if self.detached {
+            return if e.host.closed { Err(CLOSED) } else { Ok(()) };
         }
         if !e.initiator && !self.authenticated && e.peer.spis().0 == 0 && e.host.cookie_required {
             self.since = ms;
@@ -375,8 +413,10 @@ impl Link {
                 && !entry.host.closed
             {
                 let _ = socket.shutdown(std::net::Shutdown::Both);
-                self.detached = Some(ms);
+                self.detached = true;
                 entry.detached = true;
+                entry.peer.discard_tcp_fragments();
+                entry.host.fragment = None;
                 self.tx.bytes.clear();
                 self.tx.offset = 0;
                 return Ok(());
@@ -515,7 +555,12 @@ struct Receiver<'a, 'b> {
     ms: u64,
 }
 impl Receiver<'_, '_> {
-    fn resume(&mut self, frame: Frame<'_>, socket: &TcpStream, tx: &mut Pending) -> Check<bool> {
+    fn resume(
+        &mut self,
+        frame: Frame<'_>,
+        proof: &mut TcpPathProof,
+        tx: &mut Pending,
+    ) -> Check<bool> {
         match frame {
             Frame::Ike(packet) => {
                 let e = self.registry.entry(self.key)?;
@@ -526,25 +571,18 @@ impl Receiver<'_, '_> {
                     tx.queue(Frame::Ike(reply), self.ms)?;
                     return Ok(false);
                 }
-                if e.host.interrupted
-                    || e.host.closed
-                    || !e.input.packets.is_empty()
-                    || e.peer
-                        .check_tcp_reconnect_request(packet, self.scratch)
-                        .is_err()
-                {
+                if e.host.interrupted || e.host.closed || !e.input.packets.is_empty() {
                     return Ok(false);
                 }
-                let source = socket.peer_addr().map_err(|_| IO)?;
-                e.dispatch_with_acceptance(
-                    Event::Packet {
+                let accepted = e.dispatch_with_acceptance(
+                    Event::TcpPathPacket {
                         bytes: packet,
-                        source,
-                        half_open: 0,
+                        proof,
                     },
                     self.ms,
                     false,
-                )
+                )?;
+                Ok(accepted && proof.accepted())
             }
             Frame::Esp(packet) => self.esp(packet),
             Frame::Keepalive => Ok(false),

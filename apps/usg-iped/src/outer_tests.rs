@@ -89,6 +89,10 @@ fn combined_tcp_and_new_generation() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!b.connected());
+    l.b.step(l.b.now_ms + 61_000).unwrap();
+    b.poll(&mut l.b).unwrap();
+    assert_eq!(l.b.entry(y).unwrap().peer.spis(), spis);
+    assert!(l.b.entry(y).unwrap().host.owns(1));
     let mut replacement = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     assert_ne!(replacement.local_addr().unwrap(), d.peers[0].remote);
     b.offer_resume(&mut l.b, listener.accept().unwrap().0)
@@ -133,9 +137,12 @@ fn combined_tcp_and_new_generation() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!b.connected());
-    l.b.step(l.b.now_ms + 60_000).unwrap();
-    assert!(b.poll(&mut l.b).is_err());
-    assert!(l.b.entry(y).is_err());
+    let hard_expiry = u64::from(d.peers[0].tunnels[0].hard_secs) * 1000 + 2000;
+    l.b.step(hard_expiry).unwrap();
+    b.poll(&mut l.b).unwrap();
+    assert!(!l.b.entry(y).unwrap().host.owns(1));
+    assert_eq!(l.b.entry(y).unwrap().peer.spis(), spis);
+    l.b.remove(y).unwrap();
     l.a.remove(x).unwrap();
     let (_, next) = add(&mut l.a, &mut l.b, 0);
     assert_ne!(y, next);

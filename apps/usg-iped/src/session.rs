@@ -321,6 +321,13 @@ struct Output {
     since: Option<u64>,
 }
 impl Output {
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.ends.clear();
+        self.since = None;
+        self.start = 0;
+    }
+
     fn push(&mut self, batch: PacketBatch<'_>, ms: u64) -> Check<()> {
         self.since.get_or_insert(ms);
         for p in batch.iter() {
@@ -342,9 +349,7 @@ impl Output {
         self.start = end;
         self.ends.pop_front();
         if self.ends.is_empty() {
-            self.bytes.clear();
-            self.since = None;
-            self.start = 0
+            self.clear();
         }
         true
     }
@@ -623,6 +628,11 @@ impl Entry<'_> {
             }
             self.dispatch(Event::Control(Command::Delete), ms, true)?;
             return self.host.closed.then_some(true).ok_or(FAILED);
+        }
+        // The peer retains its own retransmission cache. Discard undeliverable
+        // transport output so it cannot suspend protocol or lifetime timers.
+        if self.detached {
+            self.host.output.clear();
         }
         if !self.detached
             && self

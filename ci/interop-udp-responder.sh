@@ -189,10 +189,6 @@ charon {
 }
 CONF
 fi
-if [[ "$transport" == tcp ]]; then
-    # Preserve AUTH fragmentation while a pure KEM rekey fits in one SK record.
-    docker exec "$peer" sed -i '/^charon {/a\  fragment_size = 2400' /etc/strongswan.conf
-fi
 docker exec -d "$peer" /usr/lib/strongswan/charon
 ctl() { docker exec "$peer" swanctl "$@"; }
 for _ in {1..30}; do
@@ -288,6 +284,9 @@ done
 printf 'PASS authenticated %s %s tunnel with bidirectional protected traffic\n' "$profile" "${transport^^}"
 events=$root_lab/control/events
 if [[ "$transport" == tcp ]]; then
+    touch "$lab/detach-esp"
+    wait_count 'category=binding direction=local outcome=detached' 1 "$events"
+    if [[ "$profile" == pure ]]; then sleep 62; fi
     touch "$lab/resume-esp"
     wait_count 'TCP fixture opened resume-esp' 1 "$lab/tcp-counts"
     wait_count 'category=binding direction=local outcome=detached' 1 "$events"
@@ -297,6 +296,7 @@ if [[ "$transport" == tcp ]]; then
     wait_count 'category=binding direction=local outcome=resumed' 1 "$events"
     test "$(grep -Fc 'category=child direction=local outcome=active' "$events")" -eq 1
     echo 'PASS changed source address and port, replay did not resume, fresh ESP resumed original Child SA'
+    if [[ "$profile" == pure ]]; then echo 'PASS original SAs retained across more than 60 seconds offline'; fi
 fi
 followup_count() {
     docker exec "$peer" awk '/parsed IKE_FOLLOWUP_KE response/ {total++} END {print total+0}' /tmp/ipe-exchanges.log
@@ -320,11 +320,21 @@ echo 'PASS independent initiator Child rekey and bidirectional traffic'
 if [[ "$transport" == tcp ]]; then
     touch "$lab/resume-ike"
     wait_count 'TCP fixture opened resume-ike' 1 "$lab/tcp-counts"
-    wait_count 'category=binding direction=local outcome=detached' 2 "$events"
     wait_count 'PASS identical cached IKE reply on candidate TCP stream' 1 "$lab/tcp-counts"
     test "$(grep -Fc 'category=binding direction=local outcome=resumed' "$events")" -eq 1
 fi
-ctl --rekey --ike pq
+if [[ "$transport" == tcp && "$profile" == pure ]]; then
+    touch "$lab/hold-final"
+    ctl --rekey --ike pq &
+    rekey_pid=$!
+    wait_count 'TCP fixture withheld the final protected IKE fragment' 1 "$lab/tcp-counts"
+    test "$(grep -Fc 'category=binding direction=local outcome=resumed' "$events")" -eq 1
+    rm "$lab/hold-final"
+    wait "$rekey_pid"
+    echo 'PASS incomplete fragmented IKE did not promote the candidate'
+else
+    ctl --rekey --ike pq
+fi
 if [[ "$transport" == tcp ]]; then
     wait_count 'category=binding direction=local outcome=resumed' 2 "$events"
     test "$(awk '/category=binding .*outcome=resumed/ {print $2}' "$events" | sort -u | wc -l)" -eq 1
@@ -338,6 +348,13 @@ if [[ "$profile" == hybrid ]]; then
 fi
 traffic
 echo 'PASS independent initiator IKE rekey and bidirectional traffic'
+if [[ "$transport" == tcp ]]; then
+    touch "$lab/use-displaced"
+    wait_count 'TCP fixture reused the displaced stream' 1 "$lab/tcp-counts"
+    traffic
+    wait_count 'category=binding direction=local outcome=resumed' 3 "$events"
+    echo 'PASS retained old TCP stream received fresh ESP and became preferred again'
+fi
 ctl --terminate --ike pq --timeout 10
 zero_sas
 await_event 'category=session direction=local outcome=erased'

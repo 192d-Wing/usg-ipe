@@ -405,6 +405,11 @@ pub enum Event<'a> {
         source: SocketAddr,
         half_open: usize,
     },
+    /// A record from a different TCP stream for an existing responder SA.
+    TcpPathPacket {
+        bytes: &'a [u8],
+        proof: &'a mut TcpPathProof,
+    },
     /// Transport-tagged IKE input required by the separate-transport profile.
     PacketOn {
         bytes: &'a [u8],
@@ -743,6 +748,24 @@ impl Fragments {
     }
 }
 type Opened = ([u8; 32], Zeroizing<Vec<u8>>, u8);
+
+/// Reassembly and acceptance state belonging to one unselected TCP stream.
+#[derive(Default)]
+pub struct TcpPathProof {
+    fragments: Option<Box<Fragments>>,
+    accepted: bool,
+}
+impl TcpPathProof {
+    pub fn accepted(&self) -> bool {
+        self.accepted
+    }
+
+    pub fn assembling(&self) -> bool {
+        self.fragments
+            .as_ref()
+            .is_some_and(|parts| parts.header.is_some())
+    }
+}
 /// One message's packets, borrowing the peer's preallocated flight cache.
 #[derive(Clone, Copy)]
 pub struct PacketBatch<'a> {
@@ -1026,49 +1049,9 @@ impl Peer {
         (self.0.sa.i, self.0.sa.r)
     }
 
-    /// Check a complete fresh request before a TCP responder moves its send
-    /// path. Process it before examining another candidate for this SA.
-    pub fn check_tcp_reconnect_request(&self, bytes: &[u8], scratch: &mut [u8]) -> Result<()> {
-        let peer = &self.0;
-        ensure(peer.tcp && !peer.initiator && self.authenticated())?;
-        let message = MessageView::parse(bytes).map_err(|_| Error)?;
-        let header = message.header;
-        ensure(
-            (header.initiator, header.responder) == self.spis()
-                && header.flags & 0x28 == 8
-                && header.id == peer.id
-                && !matches_tag(&peer.last, bytes)
-                && match header.exchange {
-                    36 => peer.stage == Stage::Ready,
-                    37 => peer.stage != Stage::ReverseDelete,
-                    44 => matches!(peer.stage, Stage::Ready | Stage::Follow(_)),
-                    _ => false,
-                },
-        )?;
-        let payload = message.payloads.first().ok_or(Error)?;
-        ensure(message.payloads.len() == 1 && payload.kind == 46)?;
-        let (iv, ciphertext) = payload.body.split_at_checked(8).ok_or(Error)?;
-        ensure(ciphertext.len() >= 17)?;
-        struct Wipe<'a>(&'a mut [u8]);
-        impl Drop for Wipe<'_> {
-            fn drop(&mut self) {
-                self.0.zeroize();
-            }
-        }
-        let plain = Wipe(scratch.get_mut(..ciphertext.len()).ok_or(Error)?);
-        plain.0.copy_from_slice(ciphertext);
-        PacketKeys::new(peer.sa.keys()?, true)?.crypt(
-            peer.c.provider.as_ref(),
-            peer.c.cipher,
-            false,
-            &bytes[..32],
-            iv,
-            plain.0,
-        )?;
-        let end = plain.0.len() - 17;
-        let length = end.checked_sub(usize::from(plain.0[end])).ok_or(Error)?;
-        Payloads::parse(payload.inner, &plain.0[..length], true).map_err(|_| Error)?;
-        Ok(())
+    /// Discard an incomplete message when switching receive streams.
+    pub fn discard_tcp_fragments(&mut self) {
+        self.0.fragments.reset();
     }
 
     /// Answer an exact duplicate on a probationary TCP socket without moving
@@ -1443,6 +1426,7 @@ impl PeerState {
                 ensure(self.separate_start.is_none())?;
                 self.packet(bytes, source, half_open, out)?
             }
+            Event::TcpPathPacket { bytes, proof } => self.tcp_path_packet(bytes, proof, out)?,
             Event::PacketOn {
                 bytes,
                 source,
@@ -1595,6 +1579,71 @@ impl PeerState {
         }
         Ok(())
     }
+    fn tcp_path_packet(
+        &mut self,
+        bytes: &[u8],
+        proof: &mut TcpPathProof,
+        out: &mut Actions,
+    ) -> Result<()> {
+        proof.accepted = false;
+        let message = MessageView::parse(bytes).map_err(|_| Error)?;
+        let header = message.header;
+        ensure(
+            self.tcp
+                && !self.initiator
+                && (header.initiator, header.responder) == (self.sa.i, self.sa.r)
+                && self.sa.r != 0
+                && header.flags & 0x28 == 8
+                && header.id == self.id
+                && (self.id != u32::MAX || self.stage == Stage::RetireIke)
+                && !matches_tag(&self.last, bytes)
+                && matches!(
+                    (self.stage, header.exchange),
+                    (Stage::Ready, 36 | 37 | 44)
+                        | (Stage::Follow(_), 37 | 44)
+                        | (
+                            Stage::RetireIke | Stage::RetireChild { .. } | Stage::Info(_),
+                            37
+                        )
+                ),
+        )?;
+        let fragmented = message.payloads.first().is_some_and(|p| p.kind == 53);
+        let fragments = if fragmented {
+            Some(
+                proof
+                    .fragments
+                    .get_or_insert_with(|| Box::new(Fragments::new()))
+                    .as_mut(),
+            )
+        } else {
+            None
+        };
+        let Some((aad, mut plain, inner)) = self.open_packet(&message, bytes, fragments)? else {
+            return Ok(());
+        };
+        let result = Payloads::parse(inner, &plain, true)
+            .map_err(|_| Error)
+            .and_then(|p| self.process(header.exchange, p, &aad, &plain, out));
+        plain.zeroize();
+        if fragmented {
+            let fragments = proof.fragments.as_mut().ok_or(Error)?;
+            fragments.assembled = plain;
+            if result.is_ok() {
+                std::mem::swap(&mut self.last, &mut fragments.first);
+            }
+        } else {
+            self.decrypted = plain;
+            if result.is_ok() {
+                self.last.clear();
+                self.last.extend_from_slice(bytes);
+            }
+        }
+        result?;
+        self.fragments.reset();
+        proof.accepted = true;
+        Ok(())
+    }
+
     fn decode_packet<'a>(
         &mut self,
         bytes: &'a [u8],
@@ -2530,6 +2579,19 @@ impl PeerState {
         Ok(())
     }
     fn open(&mut self, m: &MessageView, raw: &[u8]) -> Result<Option<Opened>> {
+        let opened = self.open_packet(m, raw, None)?;
+        if m.payloads.first().is_some_and(|p| p.kind == 46) {
+            self.fragments.reset();
+        }
+        Ok(opened)
+    }
+
+    fn open_packet(
+        &mut self,
+        m: &MessageView,
+        raw: &[u8],
+        probation: Option<&mut Fragments>,
+    ) -> Result<Option<Opened>> {
         // Keep the packet allocation in the peer if the provider unwinds.
         struct WipeScratch<'a>(&'a mut zeroize::Zeroizing<Vec<u8>>);
         impl Drop for WipeScratch<'_> {
@@ -2559,7 +2621,6 @@ impl PeerState {
         let pad = scratch.0[body_len - 1] as usize;
         let len = (body_len - 1).checked_sub(pad).ok_or(Error)?;
         if !frag {
-            self.fragments.reset();
             let aad = raw[..32].try_into().map_err(|_| Error)?;
             scratch.0[len..].zeroize();
             scratch.0.truncate(len);
@@ -2568,7 +2629,7 @@ impl PeerState {
         let b = payload.body;
         let index = u16::from_be_bytes([b[0], b[1]]) as usize - 1;
         let count = u16::from_be_bytes([b[2], b[3]]) as usize;
-        let f = &mut self.fragments;
+        let f = probation.unwrap_or(&mut self.fragments);
         if f.insert(m.header, index, count, &scratch.0[..len])? && index == 0 {
             f.inner = payload.inner;
             f.first.clear();

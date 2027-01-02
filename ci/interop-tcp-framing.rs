@@ -71,18 +71,37 @@ fn main() -> io::Result<()> {
     let mut last_ike = Vec::new();
     let mut last_reply = Vec::new();
     let mut expected_duplicate = None;
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut displaced = None;
+    let mut detached = false;
+    let mut held_fragment: Option<Vec<u8>> = None;
+    let deadline = Instant::now() + Duration::from_secs(170);
     while Instant::now() < deadline {
+        if Path::new("detach-esp").exists() {
+            std::fs::remove_file("detach-esp")?;
+            stream.write_all(&[0])?;
+            stream.shutdown(std::net::Shutdown::Both)?;
+            detached = true;
+        }
+        if Path::new("use-displaced").exists() {
+            std::fs::remove_file("use-displaced")?;
+            let old = displaced
+                .as_mut()
+                .ok_or_else(|| io::Error::other("no overlapping stream"))?;
+            std::mem::swap(&mut stream, old);
+            pending.clear();
+            println!("TCP fixture reused the displaced stream");
+        }
         for flag in ["resume-esp", "resume-ike"] {
             if !Path::new(flag).exists() {
                 continue;
             }
             std::fs::remove_file(flag)?;
             let old = stream.local_addr()?;
-            // Leave a partial record for the daemon to discard on FIN.
-            stream.write_all(&[0])?;
-            stream.shutdown(std::net::Shutdown::Both)?;
-            stream = replacement()?;
+            let prior = std::mem::replace(&mut stream, replacement()?);
+            if flag == "resume-ike" {
+                displaced = Some(prior);
+            }
+            detached = false;
             let next = stream.local_addr()?;
             if old.port() == next.port() || (flag == "resume-esp" && old.ip() == next.ip()) {
                 return Err(io::Error::other("fixture source tuple did not change"));
@@ -103,6 +122,15 @@ fn main() -> io::Result<()> {
             }
             println!("TCP fixture opened {flag} from {old} to {next}");
         }
+        if detached {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+        if !Path::new("hold-final").exists()
+            && let Some(fragment) = held_fragment.take()
+        {
+            write_record(&mut stream, &fragment, true)?;
+        }
         for (socket, floated_port) in [(&ike, false), (&floated, true)] {
             let length = match socket.recv(&mut scratch) {
                 Ok(length) => length,
@@ -122,7 +150,19 @@ fn main() -> io::Result<()> {
                 last_esp.clear();
                 last_esp.extend_from_slice(packet);
             }
-            write_record(&mut stream, packet, floated_port)?;
+            if control
+                && floated_port
+                && Path::new("hold-final").exists()
+                && packet.get(20) == Some(&53)
+                && packet.get(36..38) == packet.get(38..40)
+            {
+                if held_fragment.is_none() {
+                    println!("TCP fixture withheld the final protected IKE fragment");
+                }
+                held_fragment = Some(packet.to_vec());
+            } else {
+                write_record(&mut stream, packet, floated_port)?;
+            }
             seen[0][usize::from(!control)] += 1;
         }
 
