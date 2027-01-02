@@ -29,6 +29,8 @@ fn inside(v6: bool, initiator: bool) -> Vec<u8> {
 
 #[test]
 fn combined_tcp_and_new_generation() {
+    use std::io::Write;
+    use usg_ipe::transport::{Frame, TCP_PREFIX};
     let (mut c, mut d) = (config(), mirror());
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -48,6 +50,7 @@ fn combined_tcp_and_new_generation() {
     std::io::Write::write_all(&mut inject, &[0, 3, 255]).unwrap();
     drop(inject);
     let mut sent = 0;
+    let mut replay = Vec::new();
     for tick in 0..2000 {
         l.a.step(tick).unwrap();
         l.b.step(tick).unwrap();
@@ -64,7 +67,10 @@ fn combined_tcp_and_new_generation() {
                     .plane
                     .protect(&inside(sent == 1, true), tick / 1000)
                     .unwrap();
-            sent += usize::from(a.send_esp(&mut l.a, &p).unwrap())
+            if a.send_esp(&mut l.a, &p).unwrap() {
+                replay = p;
+                sent += 1;
+            }
         }
         if b.accepted_esp == 2 {
             break;
@@ -73,13 +79,62 @@ fn combined_tcp_and_new_generation() {
     }
     assert_eq!(b.accepted_esp, 2);
     assert!(l.b.entry(y).unwrap().host.owns(1));
+    let spis = l.b.entry(y).unwrap().peer.spis();
     drop(a);
     for _ in 0..100 {
-        if b.poll(&mut l.b).is_err() {
+        b.poll(&mut l.b).unwrap();
+        if !b.connected() {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(!b.connected());
+    let mut replacement = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    assert_ne!(replacement.local_addr().unwrap(), d.peers[0].remote);
+    b.offer_resume(&mut l.b, listener.accept().unwrap().0)
+        .unwrap();
+    replacement.write_all(TCP_PREFIX).unwrap();
+    let mut record = [0; 256];
+    let mut send = |p| {
+        let n = Frame::Esp(p).write_into(true, &mut record).unwrap();
+        replacement.write_all(&record[..n]).unwrap();
+    };
+    send(&replay);
+    for _ in 0..5 {
+        b.poll(&mut l.b).unwrap();
+    }
+    assert!(!b.connected());
+    assert_eq!(b.accepted_esp, 2);
+    let fresh =
+        l.a.entry(x)
+            .unwrap()
+            .host
+            .plane
+            .protect(&inside(false, true), 1)
+            .unwrap();
+    send(&fresh);
+    for _ in 0..100 {
+        b.poll(&mut l.b).unwrap();
+        if b.connected() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(b.connected());
+    assert_eq!(b.accepted_esp, 3);
+    assert_eq!(l.b.entry(y).unwrap().peer.spis(), spis);
+    assert!(l.b.entry(y).unwrap().host.owns(1));
+    drop(replacement);
+    for _ in 0..100 {
+        b.poll(&mut l.b).unwrap();
+        if !b.connected() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!b.connected());
+    l.b.step(l.b.now_ms + 60_000).unwrap();
+    assert!(b.poll(&mut l.b).is_err());
     assert!(l.b.entry(y).is_err());
     l.a.remove(x).unwrap();
     let (_, next) = add(&mut l.a, &mut l.b, 0);

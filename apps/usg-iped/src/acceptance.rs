@@ -353,7 +353,7 @@ fn aggregate_reservation() {
     c.limits.half_open = 2; // isolate registry ceiling from packet budget
     c.limits.tunnels_per_peer = 32;
     c.limits.child_slots = 8192;
-    c.limits.queue_per_peer = 58;
+    c.limits.queue_per_peer = 56;
     c.limits.buffer_bytes = 1 << 30;
     assert_eq!(c.limits.entry_budget() * 128, 1 << 30);
     assert!(Registry::new(&c).is_ok());

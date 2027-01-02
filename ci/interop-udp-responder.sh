@@ -174,7 +174,7 @@ connections {
   }
 }
 CONF
-if [[ "$profile" == hybrid ]]; then
+if [[ "$profile" == hybrid || "$transport" == tcp ]]; then
     cat <<'CONF' | docker exec -i "$peer" sh -c 'cat >/etc/strongswan.conf'
 include strongswan.d/*.conf
 charon {
@@ -188,6 +188,10 @@ charon {
   }
 }
 CONF
+fi
+if [[ "$transport" == tcp ]]; then
+    # Preserve AUTH fragmentation while a pure KEM rekey fits in one SK record.
+    docker exec "$peer" sed -i '/^charon {/a\  fragment_size = 2400' /etc/strongswan.conf
 fi
 docker exec -d "$peer" /usr/lib/strongswan/charon
 ctl() { docker exec "$peer" swanctl "$@"; }
@@ -317,6 +321,8 @@ if [[ "$transport" == tcp ]]; then
     touch "$lab/resume-ike"
     wait_count 'TCP fixture opened resume-ike' 1 "$lab/tcp-counts"
     wait_count 'category=binding direction=local outcome=detached' 2 "$events"
+    wait_count 'PASS identical cached IKE reply on candidate TCP stream' 1 "$lab/tcp-counts"
+    test "$(grep -Fc 'category=binding direction=local outcome=resumed' "$events")" -eq 1
 fi
 ctl --rekey --ike pq
 if [[ "$transport" == tcp ]]; then

@@ -68,6 +68,9 @@ fn main() -> io::Result<()> {
     let mut scratch = [0_u8; 65535];
     let mut pending = Vec::with_capacity(65535 * 2);
     let mut last_esp = Vec::new();
+    let mut last_ike = Vec::new();
+    let mut last_reply = Vec::new();
+    let mut expected_duplicate = None;
     let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
         for flag in ["resume-esp", "resume-ike"] {
@@ -91,6 +94,12 @@ fn main() -> io::Result<()> {
                     return Err(io::Error::other("missing prior ESP fixture packet"));
                 }
                 write_record(&mut stream, &last_esp, true)?;
+            } else {
+                if last_ike.is_empty() || last_reply.is_empty() || !udp_floated {
+                    return Err(io::Error::other("missing prior protected IKE exchange"));
+                }
+                write_record(&mut stream, &last_ike, true)?;
+                expected_duplicate = Some(last_reply.clone());
             }
             println!("TCP fixture opened {flag} from {old} to {next}");
         }
@@ -107,6 +116,8 @@ fn main() -> io::Result<()> {
             let control = !floated_port || packet.starts_with(&MARKER);
             if control {
                 udp_floated = floated_port;
+                last_ike.clear();
+                last_ike.extend_from_slice(packet);
             } else {
                 last_esp.clear();
                 last_esp.extend_from_slice(packet);
@@ -149,6 +160,16 @@ fn main() -> io::Result<()> {
                 continue;
             }
             let control = record.starts_with(&MARKER);
+            if control {
+                if let Some(expected) = expected_duplicate.take() {
+                    if expected != record {
+                        return Err(io::Error::other("cached IKE reply differed"));
+                    }
+                    println!("PASS identical cached IKE reply on candidate TCP stream");
+                }
+                last_reply.clear();
+                last_reply.extend_from_slice(record);
+            }
             if control && !udp_floated {
                 ike.send(&record[4..])?;
             } else {

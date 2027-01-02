@@ -132,6 +132,7 @@ impl Pending {
 struct Candidate {
     socket: TcpStream,
     parser: Stream,
+    tx: Pending,
     since: u64,
 }
 
@@ -243,6 +244,11 @@ impl Link {
             socket,
             parser: Stream::new(false),
             since: r.now_ms,
+            tx: Pending {
+                bytes: buffer(PACKET)?,
+                offset: 0,
+                start: r.now_ms,
+            },
         });
         Ok(())
     }
@@ -253,6 +259,13 @@ impl Link {
         };
         let ms = r.now_ms;
         if ms.saturating_sub(candidate.since) >= CANDIDATE_TIMEOUT {
+            return Ok(());
+        }
+        if candidate.tx.flush(&mut candidate.socket, ms).is_err() {
+            return Ok(());
+        }
+        if !candidate.tx.bytes.is_empty() {
+            self.candidate = Some(candidate);
             return Ok(());
         }
         let limit = candidate.parser.read_limit();
@@ -275,7 +288,7 @@ impl Link {
                     accepted: &mut self.accepted_esp,
                     ms,
                 };
-                proof = observer.resume(frame, &candidate.socket);
+                proof = observer.resume(frame, &candidate.socket, &mut candidate.tx);
             })
             .is_err()
         {
@@ -502,10 +515,17 @@ struct Receiver<'a, 'b> {
     ms: u64,
 }
 impl Receiver<'_, '_> {
-    fn resume(&mut self, frame: Frame<'_>, socket: &TcpStream) -> Check<bool> {
+    fn resume(&mut self, frame: Frame<'_>, socket: &TcpStream, tx: &mut Pending) -> Check<bool> {
         match frame {
             Frame::Ike(packet) => {
                 let e = self.registry.entry(self.key)?;
+                if !e.host.closed
+                    && !e.host.interrupted
+                    && let Some(reply) = e.peer.tcp_reconnect_cached_response(packet)
+                {
+                    tx.queue(Frame::Ike(reply), self.ms)?;
+                    return Ok(false);
+                }
                 if e.host.interrupted
                     || e.host.closed
                     || !e.input.packets.is_empty()
@@ -516,16 +536,15 @@ impl Receiver<'_, '_> {
                     return Ok(false);
                 }
                 let source = socket.peer_addr().map_err(|_| IO)?;
-                e.dispatch(
+                e.dispatch_with_acceptance(
                     Event::Packet {
                         bytes: packet,
                         source,
                         half_open: 0,
                     },
                     self.ms,
-                    true,
-                )?;
-                Ok(true)
+                    false,
+                )
             }
             Frame::Esp(packet) => self.esp(packet),
             Frame::Keepalive => Ok(false),

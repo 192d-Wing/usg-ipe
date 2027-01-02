@@ -1071,6 +1071,25 @@ impl Peer {
         Ok(())
     }
 
+    /// Answer an exact duplicate on a probationary TCP socket without moving
+    /// the send path or advancing the receive window.
+    pub fn tcp_reconnect_cached_response(&self, bytes: &[u8]) -> Option<&[u8]> {
+        let peer = &self.0;
+        if !peer.tcp || peer.initiator || !self.authenticated() || !matches_tag(&peer.last, bytes) {
+            return None;
+        }
+        let request = MessageView::parse(bytes).ok()?.header;
+        let response = peer.flight.view().get(0)?;
+        let header = MessageView::parse(response).ok()?.header;
+        (peer.flight.count == 1
+            && header.flags & 0x28 == 32
+            && header.initiator == request.initiator
+            && header.responder == request.responder
+            && header.id == request.id
+            && header.exchange == request.exchange)
+            .then_some(response)
+    }
+
     pub fn handle(&mut self, event: Event<'_>) -> Result<Vec<Action>> {
         self.0.handle(event)
     }

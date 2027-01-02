@@ -706,6 +706,16 @@ impl Entry<'_> {
     }
 
     fn dispatch(&mut self, event: Event<'_>, ms: u64, required: bool) -> Check<bool> {
+        self.dispatch_with_acceptance(event, ms, required)
+            .map(|_| true)
+    }
+
+    fn dispatch_with_acceptance(
+        &mut self,
+        event: Event<'_>,
+        ms: u64,
+        required: bool,
+    ) -> Check<bool> {
         let before = self.peer.spis();
         let mut next = Some(event);
         // One input followed by Installed and Activated. No borrowed KEYMAT escapes.
@@ -745,7 +755,7 @@ impl Entry<'_> {
                 if round != 0 || required {
                     return Err(FAILED);
                 }
-                return Ok(true);
+                return Ok(false);
             }
         }
         if next.is_some() {
