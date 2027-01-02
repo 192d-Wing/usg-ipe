@@ -143,9 +143,9 @@ jobs:
             bash ci/interop-udp-responder.sh evidence/daemon/usg-iped target/release/examples/ike_interop ci/interop-udp-supervisor.py "$suite" | tee "evidence/daemon-udp-interop-$suite.txt"
           done
           rustfmt --check --edition 2024 ci/interop-tcp-framing.rs
-          rustc --edition 2024 -D warnings ci/interop-tcp-framing.rs -o target/interop-tcp-framing
+          cargo build --locked --offline --release --example ike_tcp_framing
           for suite in pure hybrid; do
-            bash ci/interop-udp-responder.sh evidence/daemon/usg-iped target/release/examples/ike_interop ci/interop-udp-supervisor.py "$suite" target/interop-tcp-framing | tee "evidence/daemon-tcp-interop-$suite.txt"
+            bash ci/interop-udp-responder.sh evidence/daemon/usg-iped target/release/examples/ike_interop ci/interop-udp-supervisor.py "$suite" target/release/examples/ike_tcp_framing | tee "evidence/daemon-tcp-interop-$suite.txt"
           done
       - name: Bundle the exact qualified daemon
         run: |

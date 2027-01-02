@@ -1026,6 +1026,51 @@ impl Peer {
         (self.0.sa.i, self.0.sa.r)
     }
 
+    /// Check a complete fresh request before a TCP responder moves its send
+    /// path. Process it before examining another candidate for this SA.
+    pub fn check_tcp_reconnect_request(&self, bytes: &[u8], scratch: &mut [u8]) -> Result<()> {
+        let peer = &self.0;
+        ensure(peer.tcp && !peer.initiator && self.authenticated())?;
+        let message = MessageView::parse(bytes).map_err(|_| Error)?;
+        let header = message.header;
+        ensure(
+            (header.initiator, header.responder) == self.spis()
+                && header.flags & 0x28 == 8
+                && header.id == peer.id
+                && !matches_tag(&peer.last, bytes)
+                && match header.exchange {
+                    36 => peer.stage == Stage::Ready,
+                    37 => peer.stage != Stage::ReverseDelete,
+                    44 => matches!(peer.stage, Stage::Ready | Stage::Follow(_)),
+                    _ => false,
+                },
+        )?;
+        let payload = message.payloads.first().ok_or(Error)?;
+        ensure(message.payloads.len() == 1 && payload.kind == 46)?;
+        let (iv, ciphertext) = payload.body.split_at_checked(8).ok_or(Error)?;
+        ensure(ciphertext.len() >= 17)?;
+        struct Wipe<'a>(&'a mut [u8]);
+        impl Drop for Wipe<'_> {
+            fn drop(&mut self) {
+                self.0.zeroize();
+            }
+        }
+        let plain = Wipe(scratch.get_mut(..ciphertext.len()).ok_or(Error)?);
+        plain.0.copy_from_slice(ciphertext);
+        PacketKeys::new(peer.sa.keys()?, true)?.crypt(
+            peer.c.provider.as_ref(),
+            peer.c.cipher,
+            false,
+            &bytes[..32],
+            iv,
+            plain.0,
+        )?;
+        let end = plain.0.len() - 17;
+        let length = end.checked_sub(usize::from(plain.0[end])).ok_or(Error)?;
+        Payloads::parse(payload.inner, &plain.0[..length], true).map_err(|_| Error)?;
+        Ok(())
+    }
+
     pub fn handle(&mut self, event: Event<'_>) -> Result<Vec<Action>> {
         self.0.handle(event)
     }

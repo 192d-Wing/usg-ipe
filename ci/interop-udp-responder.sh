@@ -53,6 +53,7 @@ peer_pid=$(docker inspect --format '{{.State.Pid}}' "$peer")
 sudo ip link set ipe-i netns "$peer_pid"
 sudo ip -n "$ns" link set lo up
 sudo ip -n "$ns" addr add 192.0.2.1/24 dev ipe-r
+if [[ "$transport" == tcp ]]; then sudo ip -n "$ns" addr add 192.0.2.3/32 dev ipe-r; fi
 sudo ip -n "$ns" link set ipe-r mtu 3000 up
 docker exec "$peer" ip addr add 192.0.2.2/24 dev ipe-i
 docker exec "$peer" ip link set ipe-i mtu 3000 up
@@ -213,7 +214,7 @@ start() {
             sleep .25
         done
         test -f "$root_lab/control/listening"
-        sudo ip netns exec "$ns" "$adapter" | tee "$lab/tcp-counts" >/dev/null &
+        (cd "$lab" && sudo ip netns exec "$ns" "$adapter") | tee "$lab/tcp-counts" >/dev/null &
         bridge=$!
     fi
     for _ in {1..20}; do
@@ -248,6 +249,14 @@ await_event() {
     done
     grep -F "$1" "$root_lab/control/events"
 }
+wait_count() {
+    local pattern=$1 expected=$2 file=$3
+    for _ in {1..40}; do
+        if [[ $(grep -Fc "$pattern" "$file") -ge "$expected" ]]; then return; fi
+        sleep .1
+    done
+    return 1
+}
 start
 if ctl --initiate --child tunnel --timeout 12 >"$lab/wrong-result" 2>&1; then
     exit 1
@@ -273,6 +282,18 @@ for direction in in out; do
     grep -Eq 'packets [1-9][0-9]*' <<<"$counter"
 done
 printf 'PASS authenticated %s %s tunnel with bidirectional protected traffic\n' "$profile" "${transport^^}"
+events=$root_lab/control/events
+if [[ "$transport" == tcp ]]; then
+    touch "$lab/resume-esp"
+    wait_count 'TCP fixture opened resume-esp' 1 "$lab/tcp-counts"
+    wait_count 'category=binding direction=local outcome=detached' 1 "$events"
+    sleep .5
+    if grep -Fq 'category=binding direction=local outcome=resumed' "$events"; then exit 1; fi
+    traffic
+    wait_count 'category=binding direction=local outcome=resumed' 1 "$events"
+    test "$(grep -Fc 'category=child direction=local outcome=active' "$events")" -eq 1
+    echo 'PASS changed source address and port, replay did not resume, fresh ESP resumed original Child SA'
+fi
 followup_count() {
     docker exec "$peer" awk '/parsed IKE_FOLLOWUP_KE response/ {total++} END {print total+0}' /tmp/ipe-exchanges.log
 }
@@ -292,7 +313,17 @@ if [[ "$profile" == hybrid ]]; then
 fi
 traffic
 echo 'PASS independent initiator Child rekey and bidirectional traffic'
+if [[ "$transport" == tcp ]]; then
+    touch "$lab/resume-ike"
+    wait_count 'TCP fixture opened resume-ike' 1 "$lab/tcp-counts"
+    wait_count 'category=binding direction=local outcome=detached' 2 "$events"
+fi
 ctl --rekey --ike pq
+if [[ "$transport" == tcp ]]; then
+    wait_count 'category=binding direction=local outcome=resumed' 2 "$events"
+    test "$(awk '/category=binding .*outcome=resumed/ {print $2}' "$events" | sort -u | wc -l)" -eq 1
+    echo 'PASS changed TCP port and continued the same IKE session with a fresh protected request'
+fi
 await_event 'category=ike direction=local outcome=rotated'
 if [[ "$profile" == hybrid ]]; then
     after_ike=$(followup_count)

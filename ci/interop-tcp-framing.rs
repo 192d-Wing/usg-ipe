@@ -2,6 +2,7 @@
 use std::{
     io::{self, Read, Write},
     net::{TcpStream, UdpSocket},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -16,19 +17,83 @@ fn datagram(port: u16) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+#[cfg(target_os = "linux")]
+fn replacement() -> io::Result<TcpStream> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let address = |last, port: u16| libc::sockaddr_in {
+        sin_family: libc::AF_INET as _,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_ne_bytes([192, 0, 2, last]),
+        },
+        sin_zero: [0; 8],
+    };
+    let (local, remote) = (address(3, 0), address(1, 4500));
+    let size = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    // SAFETY: socket creates a new descriptor. Each subsequent address is an
+    // initialized sockaddr_in with its actual size.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let socket = OwnedFd::from_raw_fd(fd);
+        if libc::bind(socket.as_raw_fd(), (&raw const local).cast(), size) != 0
+            || libc::connect(socket.as_raw_fd(), (&raw const remote).cast(), size) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(socket.into())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn replacement() -> io::Result<TcpStream> {
+    Err(io::Error::other("reconnect fixture requires Linux"))
+}
+
+fn start_stream(stream: &mut TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_millis(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(b"IKETCP")
+}
+
 fn main() -> io::Result<()> {
     let ike = datagram(500)?;
     let floated = datagram(4500)?;
     let mut stream = TcpStream::connect((LOCAL, 4500))?;
-    stream.set_read_timeout(Some(Duration::from_millis(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    stream.write_all(b"IKETCP")?;
+    start_stream(&mut stream)?;
     let mut udp_floated = false;
     let mut seen = [[0_u64; 2]; 2];
     let mut scratch = [0_u8; 65535];
     let mut pending = Vec::with_capacity(65535 * 2);
+    let mut last_esp = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(90);
     while Instant::now() < deadline {
+        for flag in ["resume-esp", "resume-ike"] {
+            if !Path::new(flag).exists() {
+                continue;
+            }
+            std::fs::remove_file(flag)?;
+            let old = stream.local_addr()?;
+            // Leave a partial record for the daemon to discard on FIN.
+            stream.write_all(&[0])?;
+            stream.shutdown(std::net::Shutdown::Both)?;
+            stream = replacement()?;
+            let next = stream.local_addr()?;
+            if old.port() == next.port() || (flag == "resume-esp" && old.ip() == next.ip()) {
+                return Err(io::Error::other("fixture source tuple did not change"));
+            }
+            pending.clear();
+            start_stream(&mut stream)?;
+            if flag == "resume-esp" {
+                if last_esp.is_empty() {
+                    return Err(io::Error::other("missing prior ESP fixture packet"));
+                }
+                write_record(&mut stream, &last_esp, true)?;
+            }
+            println!("TCP fixture opened {flag} from {old} to {next}");
+        }
         for (socket, floated_port) in [(&ike, false), (&floated, true)] {
             let length = match socket.recv(&mut scratch) {
                 Ok(length) => length,
@@ -42,14 +107,11 @@ fn main() -> io::Result<()> {
             let control = !floated_port || packet.starts_with(&MARKER);
             if control {
                 udp_floated = floated_port;
+            } else {
+                last_esp.clear();
+                last_esp.extend_from_slice(packet);
             }
-            let record_len = u16::try_from(2 + length + if floated_port { 0 } else { 4 })
-                .map_err(|_| io::Error::other("record exceeds RFC 9329 length"))?;
-            stream.write_all(&record_len.to_be_bytes())?;
-            if !floated_port {
-                stream.write_all(&MARKER)?;
-            }
-            stream.write_all(packet)?;
+            write_record(&mut stream, packet, floated_port)?;
             seen[0][usize::from(!control)] += 1;
         }
 
@@ -100,4 +162,14 @@ fn main() -> io::Result<()> {
         io::ErrorKind::TimedOut,
         "framing lab timed out",
     ))
+}
+
+fn write_record(stream: &mut TcpStream, packet: &[u8], marker_present: bool) -> io::Result<()> {
+    let length = u16::try_from(2 + packet.len() + if marker_present { 0 } else { 4 })
+        .map_err(|_| io::Error::other("record exceeds RFC 9329 length"))?;
+    stream.write_all(&length.to_be_bytes())?;
+    if !marker_present {
+        stream.write_all(&MARKER)?;
+    }
+    stream.write_all(packet)
 }

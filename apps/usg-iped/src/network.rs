@@ -12,6 +12,7 @@ use usg_ipe::{
 const IO: &str = "outer transport unavailable";
 const CLOSED: &str = "outer connection closed";
 const TIMEOUT: u64 = 60_000;
+const CANDIDATE_TIMEOUT: u64 = 10_000;
 
 pub enum Sockets {
     Tcp(TcpStream),
@@ -128,8 +129,13 @@ impl Pending {
     }
 }
 
-/// A connection is inseparable from its slot generation. A replacement
-/// requires fresh admission, including a new Peer, Plane, parser and timers.
+struct Candidate {
+    socket: TcpStream,
+    parser: Stream,
+    since: u64,
+}
+
+/// A slot owns the SAs. TCP parsers and pending record offsets belong to a socket.
 pub struct Link {
     key: Key,
     correlation: u64,
@@ -142,6 +148,8 @@ pub struct Link {
     rotated: u64,
     next_keepalive: u64,
     authenticated: bool,
+    detached: Option<u64>,
+    candidate: Option<Candidate>,
     next_tunnel: u8,
     pub accepted_esp: u64,
 }
@@ -200,6 +208,8 @@ impl Link {
             rotated: ms,
             next_keepalive: ms.saturating_add(20_000),
             authenticated: false,
+            detached: None,
+            candidate: None,
             next_tunnel: 1,
             accepted_esp: 0,
         })
@@ -209,6 +219,86 @@ impl Link {
     }
     pub fn key(&self) -> Key {
         self.key
+    }
+
+    pub fn connected(&self) -> bool {
+        self.detached.is_none()
+    }
+
+    pub fn offer_resume(&mut self, r: &mut Registry, socket: TcpStream) -> Check<()> {
+        let entry = r.entry(self.key)?;
+        if self.candidate.is_some()
+            || !matches!(self.sockets, Sockets::Tcp(_))
+            || entry.initiator
+            || !entry.peer.authenticated()
+            || entry.host.closed
+            || socket.local_addr().ok() != Some(entry.local)
+            || socket.peer_addr().is_err()
+        {
+            return Err(IO);
+        }
+        socket.set_nonblocking(true).map_err(|_| IO)?;
+        socket.set_nodelay(true).map_err(|_| IO)?;
+        self.candidate = Some(Candidate {
+            socket,
+            parser: Stream::new(false),
+            since: r.now_ms,
+        });
+        Ok(())
+    }
+
+    fn resume(&mut self, r: &mut Registry) -> Check<()> {
+        let Some(mut candidate) = self.candidate.take() else {
+            return Ok(());
+        };
+        let ms = r.now_ms;
+        if ms.saturating_sub(candidate.since) >= CANDIDATE_TIMEOUT {
+            return Ok(());
+        }
+        let limit = candidate.parser.read_limit();
+        let n = match nonblocking(candidate.socket.read(&mut self.input[..limit])) {
+            Ok(None) => {
+                self.candidate = Some(candidate);
+                return Ok(());
+            }
+            Ok(Some(n)) if n != 0 => n,
+            _ => return Ok(()),
+        };
+        let mut proof = Ok(false);
+        if candidate
+            .parser
+            .feed(&self.input[..n], |frame| {
+                let mut observer = Receiver {
+                    registry: r,
+                    key: self.key,
+                    scratch: &mut self.scratch,
+                    accepted: &mut self.accepted_esp,
+                    ms,
+                };
+                proof = observer.resume(frame, &candidate.socket);
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
+        if !proof? {
+            self.candidate = Some(candidate);
+            return Ok(());
+        }
+        if let Sockets::Tcp(old) = &self.sockets {
+            let _ = old.shutdown(std::net::Shutdown::Both);
+        }
+        self.sockets = Sockets::Tcp(candidate.socket);
+        self.stream = candidate.parser;
+        self.tx.bytes.clear();
+        self.tx.offset = 0;
+        self.detached = None;
+        let entry = r.entry(self.key)?;
+        entry.detached = false;
+        if entry.host.output.since.is_some() {
+            entry.host.output.since = Some(ms);
+        }
+        Ok(())
     }
 
     /// At most one TCP read or one datagram per supplied socket per call.
@@ -223,11 +313,21 @@ impl Link {
         let ms = r.now_ms;
         let key = self.key;
         let draining = r.draining;
+        if !draining {
+            self.resume(r)?;
+        }
         let e = r.entry(key)?;
         if e.host.interrupted {
             return Ok(());
         }
         self.authenticated |= e.peer.established();
+        if let Some(since) = self.detached {
+            return if e.host.closed || ms.saturating_sub(since) >= TIMEOUT {
+                Err(CLOSED)
+            } else {
+                Ok(())
+            };
+        }
         if !e.initiator && !self.authenticated && e.peer.spis().0 == 0 && e.host.cookie_required {
             self.since = ms;
         }
@@ -253,7 +353,23 @@ impl Link {
             self.next_tunnel += 1;
         }
         let floated = e.host.floated;
-        self.read(r, ms, floated)?;
+        if let Err(error) = self.read(r, ms, floated) {
+            let entry = r.entry(key)?;
+            if let Sockets::Tcp(socket) = &self.sockets
+                && !draining
+                && !entry.initiator
+                && entry.peer.authenticated()
+                && !entry.host.closed
+            {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+                self.detached = Some(ms);
+                entry.detached = true;
+                self.tx.bytes.clear();
+                self.tx.offset = 0;
+                return Ok(());
+            }
+            return Err(error);
+        }
         self.transmit(r, ms, floated)
     }
 
@@ -386,6 +502,36 @@ struct Receiver<'a, 'b> {
     ms: u64,
 }
 impl Receiver<'_, '_> {
+    fn resume(&mut self, frame: Frame<'_>, socket: &TcpStream) -> Check<bool> {
+        match frame {
+            Frame::Ike(packet) => {
+                let e = self.registry.entry(self.key)?;
+                if e.host.interrupted
+                    || e.host.closed
+                    || !e.input.packets.is_empty()
+                    || e.peer
+                        .check_tcp_reconnect_request(packet, self.scratch)
+                        .is_err()
+                {
+                    return Ok(false);
+                }
+                let source = socket.peer_addr().map_err(|_| IO)?;
+                e.dispatch(
+                    Event::Packet {
+                        bytes: packet,
+                        source,
+                        half_open: 0,
+                    },
+                    self.ms,
+                    true,
+                )?;
+                Ok(true)
+            }
+            Frame::Esp(packet) => self.esp(packet),
+            Frame::Keepalive => Ok(false),
+        }
+    }
+
     fn datagrams(
         &mut self,
         ike: &UdpSocket,
@@ -424,11 +570,9 @@ impl Receiver<'_, '_> {
         Ok(())
     }
     fn receive(&mut self, frame: Frame<'_>, tcp: bool) -> Check<()> {
-        let devices = self.registry.devices.clone();
-        let draining = self.registry.draining;
-        let e = self.registry.entry(self.key)?;
         match frame {
             Frame::Ike(p) => {
+                let e = self.registry.entry(self.key)?;
                 if !e.host.closed
                     && e.routes(p)
                     && let Err(err) = e.input.push(p)
@@ -438,35 +582,44 @@ impl Receiver<'_, '_> {
                 }
             }
             Frame::Esp(p) => {
-                if draining || p.len() < 8 || e.host.closed {
-                    return Ok(());
-                }
-                let spi = u32::from_be_bytes(p[..4].try_into().map_err(|_| IO)?);
-                let tunnel = e
-                    .host
-                    .routes
-                    .borrow()
-                    .iter()
-                    .find(|r| r.owner == self.key && r.destination == e.local.ip() && r.spi == spi)
-                    .map(|r| r.tunnel);
-                if let Some(t) = tunnel
-                    && e.peer.tunnel_for_spi(spi) == Some(t)
-                    && let Ok(n) = e.host.plane.unprotect_into(p, self.ms / 1000, self.scratch)
-                {
-                    use zeroize::Zeroize;
-                    let delivered = devices.as_ref().map_or(Ok(true), |d| {
-                        d.deliver(self.key.slot, t, &self.scratch[..n])
-                    });
-                    self.scratch[..n].zeroize();
-                    if delivered? {
-                        *self.accepted = self.accepted.saturating_add(1);
-                    }
-                }
+                self.esp(p)?;
             }
             // RFC 9329 §6.6 also requires silent discard on TCP.
             Frame::Keepalive => (),
         }
         Ok(())
+    }
+
+    fn esp(&mut self, p: &[u8]) -> Check<bool> {
+        let devices = self.registry.devices.clone();
+        let draining = self.registry.draining;
+        let e = self.registry.entry(self.key)?;
+        if draining || p.len() < 8 || e.host.closed || e.host.interrupted {
+            return Ok(false);
+        }
+        let spi = u32::from_be_bytes(p[..4].try_into().map_err(|_| IO)?);
+        let tunnel = e
+            .host
+            .routes
+            .borrow()
+            .iter()
+            .find(|r| r.owner == self.key && r.destination == e.local.ip() && r.spi == spi)
+            .map(|r| r.tunnel);
+        if let Some(t) = tunnel
+            && e.peer.tunnel_for_spi(spi) == Some(t)
+            && let Ok(n) = e.host.plane.unprotect_into(p, self.ms / 1000, self.scratch)
+        {
+            use zeroize::Zeroize;
+            let delivered = devices.as_ref().map_or(Ok(true), |d| {
+                d.deliver(self.key.slot, t, &self.scratch[..n])
+            });
+            self.scratch[..n].zeroize();
+            if delivered? {
+                *self.accepted = self.accepted.saturating_add(1);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 

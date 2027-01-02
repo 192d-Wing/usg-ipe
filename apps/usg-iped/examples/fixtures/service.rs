@@ -210,7 +210,7 @@ fn run(config: String, streams: Vec<TcpStream>, listener: Option<TcpListener>) -
         assert!(
             std::str::from_utf8(&records)
                 .unwrap()
-                .contains("outcome=retired")
+                .contains("outcome=detached")
         );
         super::lab::handoff(&control, fresh.as_raw_fd(), index)?;
     }

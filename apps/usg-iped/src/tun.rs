@@ -144,6 +144,9 @@ impl Pump {
 }
 
 fn forward(r: &mut Registry, link: &mut Link, rule: &Rule, packet: &[u8], out: &mut [u8]) {
+    if !link.connected() {
+        return;
+    }
     let key = link.key();
     let now = r.now_ms / 1000;
     let Ok(e) = r.entry(key) else { return };

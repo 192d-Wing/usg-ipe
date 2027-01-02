@@ -1,5 +1,6 @@
 """Open the packaged UDP daemon's Linux descriptors for a disposable test."""
 import fcntl
+from array import array
 import os
 from pathlib import Path
 import socket
@@ -27,14 +28,16 @@ def main():
     if not uid or not gid:
         raise ValueError("daemon requires a non-root identity")
     config = Path("service.toml")
+    listener = None
     if transport == "tcp":
-        with socket.socket() as listener:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind((LOCAL, 4500))
-            listener.listen(1)
-            listener.settimeout(10)
-            Path("../control/listening").touch()
-            ike, (host, port) = listener.accept()
+        listener = socket.socket()
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((LOCAL, 4500))
+        listener.listen(1)
+        listener.settimeout(10)
+        Path("../control/listening").touch()
+        ike, (host, port) = listener.accept()
+        listener.setblocking(False)
         text = config.read_text().replace('remote = "192.0.2.2:500"', f'remote = "{host}:{port}"')
         config = Path("../control/tcp.toml")
         config.write_text(text)
@@ -70,6 +73,15 @@ def main():
     control.settimeout(0.2)
     with Path("../control/events").open("wb", buffering=0) as events:
         for _ in range(2000):
+            if listener is not None:
+                try:
+                    candidate, _ = listener.accept()
+                except BlockingIOError:
+                    pass
+                else:
+                    with candidate:
+                        control.sendmsg([b"\x80"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                                   array("i", [candidate.fileno()]))])
             try:
                 record = control.recv(192)
             except TimeoutError:

@@ -339,7 +339,7 @@ fn sockets(cfg: &Config) -> Check<(Vec<Sockets>, OwnedFd)> {
 }
 
 // A trusted supervisor supplies a replacement connection for a retired slot.
-// Accept exactly one index byte and one descriptor, without inheriting rights.
+// Accept one index byte (high bit requests SA continuation) and one descriptor.
 fn replacement(channel: &OwnedFd) -> Check<Option<(usize, OwnedFd)>> {
     // SAFETY: the sole iovec is writable for one byte. Storage is aligned
     // for cmsghdr, with msg_controllen limited to exactly one int of data.
@@ -404,18 +404,33 @@ fn reconnect(
     cfg: &Config,
     registry: &mut Registry,
     links: &mut [Option<Link>],
-    index: usize,
+    request: usize,
     fd: OwnedFd,
 ) -> Check<()> {
+    let index = request & 0x7f;
+    let resume = request & 0x80 != 0;
     let peer = cfg.peers.get(index).ok_or(SOCKET)?;
-    if peer.transport != Transport::Tcp || links[index].is_some() {
+    if peer.transport != Transport::Tcp {
         return Err(SOCKET);
     }
     verify(fd.as_raw_fd(), libc::SOCK_STREAM)?;
     let stream = TcpStream::from(fd);
+    if resume {
+        return links[index]
+            .as_mut()
+            .ok_or(SOCKET)?
+            .offer_resume(registry, stream);
+    }
     if stream.local_addr().ok() != Some(peer.local) || stream.peer_addr().ok() != Some(peer.remote)
     {
         return Err(SOCKET);
+    }
+    if let Some(link) = &links[index] {
+        if link.connected() {
+            return Err(SOCKET);
+        }
+        registry.remove(link.key())?;
+        links[index] = None;
     }
     links[index] = Some(attach(cfg, registry, index, Sockets::Tcp(stream))?);
     Ok(())
@@ -557,7 +572,17 @@ fn poll_links(
         if forwarding {
             report(r, link, channel)
         }
+        let was_connected = link.connected();
         if link.poll(r).is_ok() {
+            if was_connected && !link.connected() {
+                if forwarding {
+                    event(channel, link.correlation(), "binding", "local", "detached");
+                } else {
+                    eprintln!("outer binding detached");
+                }
+            } else if !was_connected && link.connected() && forwarding {
+                event(channel, link.correlation(), "binding", "local", "resumed");
+            }
             continue;
         }
         if forwarding {

@@ -107,6 +107,7 @@ impl<'a> Registry<'a> {
         }
         let entry = Entry {
             attached: false,
+            detached: false,
             initiator,
             peer,
             local: binding.local,
@@ -351,6 +352,7 @@ impl Output {
 
 struct Entry<'a> {
     attached: bool,
+    detached: bool,
     peer: Peer,
     initiator: bool,
     local: SocketAddr,
@@ -622,11 +624,12 @@ impl Entry<'_> {
             self.dispatch(Event::Control(Command::Delete), ms, true)?;
             return self.host.closed.then_some(true).ok_or(FAILED);
         }
-        if self
-            .host
-            .output
-            .since
-            .is_some_and(|start| ms - start >= MAX_BLOCKED_MS)
+        if !self.detached
+            && self
+                .host
+                .output
+                .since
+                .is_some_and(|start| ms - start >= MAX_BLOCKED_MS)
         {
             return Err("blocked output expired");
         }
