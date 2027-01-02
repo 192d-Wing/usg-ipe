@@ -129,7 +129,7 @@ for phase in crash restart expiry; do
     fi
     for ns in left right; do
         grep -q "category=service direction=local outcome=stopped" "$ns/events"
-        if grep -Ev "^utc=[0-9]+ id=[0-9a-f]{16} category=(authentication|child|keymat|rekey-inputs|state|fragment|lifetime|ike|binding|session|service|replacement|admission) direction=(in|local|out) outcome=(active|rotated|missing|expired|queued|draining|stopped|retired|erased|failed|rejected) overwritten=[0-9]+ export_lost=[0-9]+$" "$ns/events" >/dev/null;then exit 1; fi
+        if grep -Ev "^utc=[0-9]+ id=[0-9a-f]{16} category=(authentication|child|keymat|rekey-inputs|state|fragment|lifetime|ike|binding|session|service|replacement|admission) direction=(in|local|out) outcome=(active|rotated|missing|expired|queued|draining|stopped|retired|detached|resumed|erased|failed|rejected) overwritten=[0-9]+ export_lost=[0-9]+$" "$ns/events" >/dev/null;then exit 1; fi
         test "$(ip netns exec "$ns" nft list chain inet guard out | grep -c "counter packets 0 bytes 0 drop")" -eq 2
     done
 done
