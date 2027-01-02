@@ -126,9 +126,10 @@ fn label(s: &str) -> bool {
 
 impl Limits {
     // Additional space for the boxed peer, transcript, fragment/retry caches,
-    // configuration and metadata, plus a selector-rich SAD per generation.
+    // configuration and metadata (including two 64 KiB TCP candidate buffers
+    // in the 2 MiB allowance), plus a selector-rich SAD per generation.
     fn entry_budget(&self) -> u64 {
-        (8 + u64::from(self.queue_per_peer)) * 65536
+        (6 + u64::from(self.queue_per_peer)) * 65536
             + (2 << 20)
             + 2 * u64::from(self.tunnels_per_peer) * 32768
     }
@@ -159,7 +160,7 @@ impl Limits {
         // per slot separately from normal work (rekey and teardown).
         let slots = u64::from(self.peers) + u64::from(self.half_open);
         let required = slots
-            .checked_mul(8 + u64::from(self.queue_per_peer))
+            .checked_mul(6 + u64::from(self.queue_per_peer))
             .and_then(|n| n.checked_mul(65536))
             .ok_or("buffer budget overflow")?;
         if !(required..=1 << 30).contains(&self.buffer_bytes) {
