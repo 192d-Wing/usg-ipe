@@ -138,8 +138,12 @@ fn combined_tcp_and_new_generation() {
     }
     assert!(!b.connected());
     let hard_expiry = u64::from(d.peers[0].tunnels[0].hard_secs) * 1000 + 2000;
-    l.b.step(hard_expiry).unwrap();
+    // The registry services one expiry notification per turn.
+    for _ in 0..d.peers[0].tunnels.len() {
+        l.b.step(hard_expiry).unwrap();
+    }
     b.poll(&mut l.b).unwrap();
+    assert!(!l.b.entry(y).unwrap().host.owns(0));
     assert!(!l.b.entry(y).unwrap().host.owns(1));
     assert_eq!(l.b.entry(y).unwrap().peer.spis(), spis);
     l.b.remove(y).unwrap();
